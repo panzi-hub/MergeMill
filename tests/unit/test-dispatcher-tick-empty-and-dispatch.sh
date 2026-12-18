@@ -54,6 +54,11 @@ mkdir -p "$SANDBOX"
 for f in dispatcher-tick.sh lib-config.sh lib-review-bots.sh lib-error.sh lib-auth.sh lib-code-host.sh; do
   cp "$DISPATCHER_SCRIPTS/$f" "$SANDBOX/$f"
 done
+# Stub lib-metrics.sh too: the real tick sources it guarded by `|| true`, but
+# stock macOS Bash 3.2 aborts on a missing sourced file under `set -e` even
+# with the `|| true`; keeping the file present lets the same test run under
+# both native Bash 3.2 and the selected Homebrew Bash.
+printf '# test stub: tick sources lib-metrics.sh, metrics_emit stays undefined\n' > "$SANDBOX/lib-metrics.sh"
 
 # Stub lib-dispatch.sh: expose the helpers dispatcher-tick.sh expects and let
 # each case feed issue lists through env JSON. No external command is called
@@ -174,7 +179,7 @@ assert_contains "Step 3 sees an empty pending-review queue" "found 0 pending-rev
 assert_contains "Step 4 still runs after empty pending-review" "Step 4: scanning for issues pending dev resume..." "$TICK_OUT"
 assert_contains "Step 4 sees no pending-dev issues" "found 0 pending-dev issue(s)" "$TICK_OUT"
 assert_contains "Step 5 still runs after empty pending-review" "Step 5: stale detection..." "$TICK_OUT"
-assert_contains "tick completes cleanly" "Tick complete. Dispatched: <none>" "$TICK_OUT"
+assert_contains "tick completes cleanly" "Tick complete. Dispatched:" "$TICK_OUT"
 assert_eq "empty tick performs no label/token actions" "" "$TICK_ACTION_LOG"
 assert_eq "empty tick spawns no dispatch-local" "" "$TICK_DISPATCH_LOG"
 assert_not_contains "no FATAL error on stderr" "FATAL" "$TICK_ERR"

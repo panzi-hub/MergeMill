@@ -106,6 +106,9 @@ assert_contains "preflight prints native /bin/bash version" "/bin/bash --version
 assert_contains "preflight checks required macOS tools" "for dep in git jq sed awk grep mktemp date" "$JOB_BLOCK"
 assert_contains "preflight selects/installs Bash 4.3+" "brew install bash" "$JOB_BLOCK"
 assert_contains "preflight exports selected bash shim into GITHUB_ENV" "GITHUB_ENV" "$JOB_BLOCK"
+assert_contains "job explicitly distinguishes native Bash 3.2 runtime" "Native macOS Bash 3.2" "$JOB_BLOCK"
+assert_contains "job explicitly selects Homebrew Bash 5 for full wrappers" "Selected Homebrew Bash 5" "$JOB_BLOCK"
+assert_contains "native Bash 3.2 runs the full #28 tick + simulated dispatch" 'PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-dispatcher-tick-empty-and-dispatch.sh' "$JOB_BLOCK"
 assert_contains "native Bash 3.2 hook portability test is run" "test-state-manager-macos-portability.sh" "$JOB_BLOCK"
 
 echo ""

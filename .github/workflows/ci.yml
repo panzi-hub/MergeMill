@@ -381,29 +381,29 @@ jobs:
             echo "MERGEMILL_BASH=$BASH_BIN"
           } >> "$GITHUB_ENV"
 
-      # The hooks layer must stay compatible with the stock /bin/bash 3.2 that
-      # ships on macOS; the pipeline tests below run under the selected modern
-      # Bash because the dispatcher/wrappers use Bash 4.3+ features.
-      - name: Native macOS Bash 3.2 hook portability
+      # Native runtime map:
+      #   - Stock macOS /bin/bash is 3.2. The hooks layer, #28 Step 3 loop,
+      #     full dispatcher tick (empty queues + one simulated dispatch), and
+      #     dispatch-local config load stay Bash-3.2 compatible and run here
+      #     under /bin/bash 3.2.
+      #   - The full dev/review adapters use Bash 4.3+ features (`local -n`,
+      #     associative arrays, `${var^^}`), so the real-wrapper config-loading
+      #     startup check below intentionally runs under the Homebrew Bash
+      #     selected above and exposed as `bash` on PATH.
+      - name: "Native macOS Bash 3.2 — hooks, #28 full tick, simulated dispatch"
         run: |
           NATIVE_SHIM="$(mktemp -d)"
           trap 'rm -rf "$NATIVE_SHIM"' EXIT
           ln -s /bin/bash "$NATIVE_SHIM/bash"
           PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-state-manager-macos-portability.sh
+          PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-dispatcher-step3-empty-seq.sh
+          PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-dispatcher-tick-empty-and-dispatch.sh
+          PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-dispatch-local-empty-session.sh
 
-      - name: Project config loading (real wrapper startup + conf resolution)
+      - name: Selected Homebrew Bash 5 — project config loading (full wrapper startup)
         run: |
           bash tests/unit/test-bash-source-empty.sh
           bash tests/unit/test-entry-point-startup-e2e.sh
-
-      - name: Empty pending-review queue (#28 regression)
-        run: bash tests/unit/test-dispatcher-step3-empty-seq.sh
-
-      - name: Real dispatcher tick — empty queues and one simulated dispatch
-        run: bash tests/unit/test-dispatcher-tick-empty-and-dispatch.sh
-
-      - name: Simulated dispatch with observable result
-        run: bash tests/unit/test-dispatch-local-empty-session.sh
 
   live-smoke:
     name: Live agent-smoke (self-hosted, label-gated)
