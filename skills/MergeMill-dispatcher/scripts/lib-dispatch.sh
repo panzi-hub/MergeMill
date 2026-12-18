@@ -2185,14 +2185,17 @@ CBREPORT
 #      is attributable post-hoc to the two ticks that raced, without journald.
 
 # Echoes seconds since the most recent dispatch-token comment on the issue.
-# Empty if no token comment exists, or if the timestamp is unparseable.
+# Empty if no token exists. Return 2 on a failed read or unparseable timestamp.
 latest_dispatch_token_age_seconds() {
   local issue_num="$1"
   local latest_iso
   latest_iso=$(itp_list_comments "$issue_num" \
-    | jq -r '[.[].body | capture("<!-- dispatcher-token: [a-zA-Z0-9_-]+ at (?<ts>[0-9TZ:-]+) mode=[a-z-]+( run=[^ ]+)? -->"; "g") | .ts] | last // empty')
+    | jq -er 'select(type == "array") | [.[].body | capture("<!-- dispatcher-token: [a-zA-Z0-9_-]+ at (?<ts>[0-9TZ:-]+) mode=[a-z-]+( run=[^ ]+)? -->"; "g") | .ts] | last // ""') || return 2
   [ -n "$latest_iso" ] || { echo ""; return; }
-  _iso_age_seconds "$latest_iso"
+  local age
+  age=$(_iso_age_seconds "$latest_iso") || return 2
+  [[ "$age" =~ ^-?[0-9]+$ ]] || return 2
+  printf '%s\n' "$age"
 }
 
 # Echoes seconds between now and an ISO-8601 UTC timestamp. Empty on parse
@@ -2223,17 +2226,18 @@ _mtime_epoch() {
 }
 
 # Returns 0 if the issue's latest dispatch token is younger than
-# DISPATCH_GRACE_PERIOD_SECONDS. Returns 1 otherwise (also when no token
-# exists — backward-compat fallthrough). Strict `<`: at-or-past the
+# DISPATCH_GRACE_PERIOD_SECONDS. Returns 1 outside grace (including no token)
+# and 2 when grace could not be checked. Strict `<`: at-or-past the
 # threshold is OUT of grace.
 #
 # DISPATCH_GRACE_PERIOD_SECONDS=0 disables the grace window entirely.
 is_within_grace_period() {
   local issue_num="$1"
   local grace="${DISPATCH_GRACE_PERIOD_SECONDS:-600}"
+  [[ "$grace" =~ ^[0-9]+$ ]] || return 2
   [ "$grace" -gt 0 ] || return 1
   local age
-  age=$(latest_dispatch_token_age_seconds "$issue_num")
+  age=$(latest_dispatch_token_age_seconds "$issue_num") || return 2
   [ -n "$age" ] || return 1
   [ "$age" -lt "$grace" ]
 }
@@ -2389,20 +2393,24 @@ _dispatch_marker_ttl() {
 # and may not have written its PID file yet (the cold-start window) — a
 # stall decision in that window would add `stalled` to a healthy
 # just-started winner whose attempt marker / labels the decision keyed on.
-# Fail toward NOT-recent (rc 1) on any infra failure: this probe only ever
-# DEFERS a stall; failing closed here would wedge stalling entirely.
+# Ordinary stall callers defer only on rc 0. Read-only recovery also
+# distinguishes a failed probe (rc 2) from a stale or absent marker (rc 1).
 _dispatch_marker_recent() {
   local issue_num="$1" base_dir mode m mtime age ttl
-  base_dir=$(pid_dir_for_project 2>/dev/null) || return 1
-  [ -n "$base_dir" ] || return 1
+  base_dir=$(pid_dir_for_project "$_PID_PROBE_DIR_MODE" 2>/dev/null) || return 2
+  [ -n "$base_dir" ] || return 2
   ttl=$(_dispatch_marker_ttl)
   local now
   now=$(date -u +%s)
   for mode in dev-new dev-resume review; do
     m="${base_dir}/dispatch-marker-${issue_num}-${mode}"
+    if [[ "$_PID_PROBE_DIR_MODE" == --read-only && -L "$m" ]]; then return 2; fi
     [ -e "$m" ] || continue
     mtime=$(_mtime_epoch "$m")
-    [ -n "$mtime" ] || continue
+    if [[ -z "$mtime" ]]; then
+      [[ "$_PID_PROBE_DIR_MODE" == --read-only ]] && return 2
+      continue
+    fi
     age=$(( now - mtime ))
     [ "$age" -lt "$ttl" ] && return 0
   done
@@ -2936,6 +2944,24 @@ pid_alive() {
   done
 
   return 1
+}
+
+# Operator-facing interpretation of pid_alive, preserving its boolean API
+# for dispatcher callers and retaining the side channel for uncertain probes.
+wrapper_lease_status() {
+  # With remote probes disabled, the controller's local filesystem cannot
+  # establish whether the remote wrapper has exited.
+  if [[ "${EXECUTION_BACKEND:-local}" == remote-aws-ssm && "${REMOTE_LIVENESS_CHECK_DISABLE:-false}" == true ]]; then
+    echo unknown; return
+  fi
+  local rc=0
+  pid_alive "$@" >/dev/null 2>&1 || rc=$?
+  case "$PID_ALIVE_LAST_VERDICT:$rc" in
+    DEFERRED:1) echo deferred ;;
+    :0) echo alive ;;
+    :1) echo dead ;;
+    *) echo unknown ;;
+  esac
 }
 
 # Echoes the current PID for the issue+kind, or empty if none.

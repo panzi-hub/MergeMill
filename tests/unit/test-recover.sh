@@ -35,33 +35,42 @@ case "$1 $2" in
       cat "$FIXTURES/pr"
     fi ;;
   'api --paginate')
-    [[ "${*: -1}" == 'repos/demo/repo/issues/42/comments' ]] || exit 1
-    echo '[[]]' ;;
+    [[ "${*: -1}" == "repos/$EXPECTED_REPO/issues/42/comments" ]] || exit 1
+    [[ ! -f "$FIXTURES/comments-error" ]] || exit 1
+    cat "$FIXTURES/comments" ;;
   'issue edit')
     echo "$*" >> "$TRACE"
-    [[ ! -f "$FIXTURES/edit-error" ]] ;;
+    [[ ! -f "$FIXTURES/edit-error" ]] || exit 1
+    jq '.labels |= (map(select(.name != "in-progress")) + [{name:"pending-review"}])' \
+      "$FIXTURES/issue" > "$FIXTURES/edited" && mv "$FIXTURES/edited" "$FIXTURES/issue" ;;
   *) echo "unexpected $*" >> "$TRACE"; exit 1 ;;
 esac
 STUB
 chmod +x "$tmp/bin/gh"
 
 cat > "$tmp/MergeMill.conf" <<'CONF'
-PROJECT_ID=default
+PROJECT_ID=preview
 REPO=demo/repo
 REPO_OWNER=demo
 CONF
 lease="$tmp/runtime/MergeMill-preview"
 events="$tmp/state/state-events/issue-42.jsonl"
+conf="$tmp/MergeMill.conf"
+repo=demo/repo
+echo '[[]]' > "$FIXTURES/comments"
+
+run_cli() {
+  env -i PATH="$tmp/bin:$PATH" HOME="$tmp" MERGEMILL_CONF="$conf" \
+    XDG_RUNTIME_DIR="$tmp/runtime" MERGEMILL_STATE_DIR="$tmp/state" \
+    TRACE="$TRACE" FIXTURES="$FIXTURES" EXPECTED_REPO="$repo" "$@"
+}
 
 expect() {
   local expected_rc="$1" needle="$2"
   shift 2
   local rc=0
   : > "$TRACE"
-  output="$(env -i PATH="$tmp/bin:$PATH" HOME="$tmp" MERGEMILL_CONF="$tmp/MergeMill.conf" \
-    XDG_RUNTIME_DIR="$tmp/runtime" MERGEMILL_STATE_DIR="$tmp/state" \
-    TRACE="$TRACE" FIXTURES="$FIXTURES" \
-    "$root/scripts/recover.sh" "$@" 2>&1)" || rc=$?
+  output="$(run_cli "$root/scripts/recover.sh" "$@" 2>&1)" || rc=$?
   if [[ "$rc" != "$expected_rc" || "$output" != *"$needle"* ]]; then
     printf 'FAIL %s: expected rc=%s and "%s", got rc=%s\n%s\n' "$*" "$expected_rc" "$needle" "$rc" "$output" >&2
     exit 1
@@ -86,6 +95,15 @@ issue_json OPEN in-progress > "$FIXTURES/issue"
 linked='[{"number":81,"state":"OPEN","closingIssuesReferences":{"nodes":[{"number":42}]}}]'
 pr_response "$linked" > "$FIXTURES/pr"
 
+refused() {
+  local preview_rc="$1" reason="$2"
+  shift 2
+  expect "$preview_rc" "$reason" "$@"
+  no_writes
+  expect 1 "$reason" --apply "$@"
+  no_writes
+}
+
 expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
 [[ "$output" == *'project: preview'* && "$output" == *'dry-run: no state was changed'* ]]
 no_writes
@@ -94,6 +112,18 @@ no_writes
 mkdir -m 750 "$lease"
 echo "$$" > "$lease/issue-42.pid"
 touch -t 200101010000 "$lease/issue-42.pid"
+refused 1 'does not match' 42 --project typo
+[[ ! -e "$tmp/runtime/MergeMill-typo" ]]
+
+# Another configured project selects both repository and PID namespace.
+conf="$tmp/other.conf"
+repo=demo/other
+printf '%s\n' PROJECT_ID=other REPO=demo/other REPO_OWNER=demo > "$conf"
+expect 0 'in-progress -> pending-review (PR #81)' --project other 42
+[[ "$output" == *'project: other   repo: demo/other'* ]]
+no_writes
+conf="$tmp/MergeMill.conf"
+repo=demo/repo
 expect 0 'dev lease is still alive' --project preview 42
 no_writes
 mode="$(stat -c '%a' "$lease" 2>/dev/null)" || mode="$(stat -f '%Lp' "$lease")"
@@ -128,9 +158,36 @@ chmod +x "$tmp/bin/stat"
 expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
 no_writes
 touch "$FIXTURES/stat-error"
-expect 1 'could not verify dev lease' 42 --apply --project preview
-no_writes
+refused 1 'could not verify dev lease' 42 --project preview
+[[ "$output" == *'alive=unknown'* && "$output" != *'declare dev crash'* ]]
+run_cli "$root/scripts/status.sh" 42 --json | jq -e \
+  '.stale.dev_pid_alive == null and .stale.review_pid_alive == false and .stale.stale_pid == false' >/dev/null
 rm "$tmp/bin/stat" "$FIXTURES/stat-error"
+
+# A just-launched wrapper may have neither PID nor heartbeat yet.
+rm "$lease/issue-42.pid" "$lease/issue-42.heartbeat"
+marker="$lease/dispatch-marker-42-dev-new"
+mkdir "$marker"
+refused 0 'recent dispatch marker' 42
+[[ -d "$marker" && ! -e "$lease/issue-42.pid" ]]
+touch -t 200101010000 "$marker"
+token_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+jq -cn --arg ts "$token_time" '[[{body:("<!-- dispatcher-token: abc at " + $ts + " mode=dev-new -->")}]]' > "$FIXTURES/comments"
+refused 0 'dispatch grace period' 42
+touch "$FIXTURES/comments-error"
+refused 1 'could not verify dispatch grace period' 42
+rm "$FIXTURES/comments-error"
+echo '[[{"body":"<!-- dispatcher-token: abc at 2001-01-01T00:00:00Z mode=dev-new -->"}]]' > "$FIXTURES/comments"
+expect 0 'in-progress -> pending-review (PR #81)' 42
+no_writes
+
+cp "$conf" "$tmp/remote.conf"
+conf="$tmp/remote.conf"
+printf '%s\n' EXECUTION_BACKEND=remote-aws-ssm REMOTE_LIVENESS_CHECK_DISABLE=true >> "$conf"
+refused 1 'could not verify dev lease' 42
+run_cli "$root/scripts/status.sh" 42 --json | jq -e \
+  '.stale.dev_pid_alive == null and .stale.review_pid_alive == null and (.next_action | contains("unknown"))' >/dev/null
+conf="$tmp/MergeMill.conf"
 
 # A body mention alone is not a linked PR.
 pr_response '[{"number":13,"state":"OPEN","body":"mentions #42"}]' > "$FIXTURES/pr"
@@ -150,9 +207,10 @@ expect 0 'issue is not in-progress' 42 --project preview
 no_writes
 expect 1 'issue is not in-progress' 42 --apply --project preview
 no_writes
-jq -cn '{state:"OPEN",labels:[{name:"in-progress"},{name:"approved"}]}' > "$FIXTURES/issue"
-expect 1 'in-progress conflicts with approved' 42 --apply --project preview
-no_writes
+for label in approved stalled reviewing pending-dev; do
+  jq -cn --arg label "$label" '{state:"OPEN",labels:[{name:"in-progress"},{name:$label}]}' > "$FIXTURES/issue"
+  refused 0 "in-progress conflicts with $label" 42
+done
 
 # A valid status display must never authorize a later stale edit.
 issue_json OPEN in-progress > "$FIXTURES/issue"
@@ -182,6 +240,10 @@ expect 1 'could not verify dev lease' 42 --project preview
 no_writes
 expect 1 'could not verify dev lease' 42 --apply --project preview
 no_writes
+issue_json OPEN reviewing > "$FIXTURES/issue"
+run_cli "$root/scripts/status.sh" 42 --json | jq -e \
+  '.stale.dev_pid_alive == null and .stale.review_pid_alive == null and (.next_action | contains("unknown"))' >/dev/null
+issue_json OPEN in-progress > "$FIXTURES/issue"
 rm "$lease"
 mv "$tmp/real-lease" "$lease"
 
@@ -204,6 +266,12 @@ touch "$FIXTURES/edit-error"
 expect 1 'transition was not applied' --project preview --apply 42
 [[ ! -e "$events" ]]
 rm "$FIXTURES/edit-error"
+expect 0 'in-progress -> pending-review (PR #81)' --project preview 42
+no_writes
 expect 0 'recovery applied: issue #42 moved in-progress -> pending-review (PR #81)' --project preview 42 --apply
 [[ "$(grep '^issue edit' "$TRACE")" == 'issue edit 42 --repo demo/repo --remove-label in-progress --add-label pending-review' ]]
 jq -se 'length == 1 and (.[0] | .issue == 42 and .remove == "in-progress" and .add == "pending-review")' "$events" >/dev/null
+run_cli "$root/scripts/status.sh" 42 --json | jq -e '.labels == ["pending-review"]' >/dev/null
+expect 1 'issue is not in-progress' --project preview 42 --apply
+! grep -q '^issue edit' "$TRACE" || exit 1
+jq -se 'length == 1' "$events" >/dev/null

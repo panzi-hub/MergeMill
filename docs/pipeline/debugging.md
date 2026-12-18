@@ -148,11 +148,13 @@ found. Secrets are never included.
 ### Previewing a manual recovery
 
 `recover.sh` prints the status dashboard followed by the decision for a manual
-handoff. Run it with the issue number. Use the same optional `--project`
-override when applying the recovery.
+handoff. Its optional `--project` must match the effective configuration's
+`PROJECT_ID`. On a multi-project host, select the project's config to read
+the repository and lease namespace together.
 
 ```bash
 bash scripts/recover.sh 42 --project my-project
+MERGEMILL_CONF=/path/to/other/scripts/MergeMill.conf bash scripts/recover.sh 42 --project other
 ```
 
 An eligible preview names the issue, label change and linked open PR. For example,
@@ -161,6 +163,12 @@ be open and carry `in-progress`. The handoff refuses the conflicting labels
 `approved`, `stalled`, `pending-dev` and `reviewing`. The development wrapper
 must have no live PID or fresh heartbeat. PR lookup uses the dispatcher's
 closing-reference and branch-name rules.
+
+A recent controller dispatch marker or an issue dispatch token inside the
+startup grace period protects a wrapper that is still starting. An unreadable
+lease or disabled remote liveness probe gives `alive=unknown` in the dashboard
+and `null` in the JSON `stale.dev_pid_alive` or `stale.review_pid_alive` field.
+Recovery requires a definite dev liveness result and readable dispatch history.
 
 A preview can also report a reason such as `dev lease is still alive`,
 `no linked PR`, or `issue is terminal (CLOSED)`. Both a plan and a confirmed

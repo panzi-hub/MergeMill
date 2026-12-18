@@ -15,10 +15,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$issue" =~ ^[0-9]+$ ]] || { echo "issue must be numeric" >&2; exit 2; }
-status_args=("$issue")
-[[ -n "$project" ]] && status_args+=(--project "$project")
-"$SCRIPT_DIR/status.sh" "${status_args[@]}"
-
 # The dashboard describes the next dispatcher tick. A manual handoff has
 # different guards, and --apply must not trust the earlier dashboard reads.
 if command -v realpath >/dev/null 2>&1; then
@@ -28,7 +24,12 @@ else
 fi
 source "${LIB_DIR}/lib-config.sh"
 load_MergeMill_conf "$SCRIPT_DIR" || true
-[[ -n "$project" ]] && export PROJECT_ID="$project"
+if [[ -n "$project" && "$project" != "${PROJECT_ID:-}" ]]; then
+  echo "refusing recovery: --project $project does not match configured PROJECT_ID ${PROJECT_ID:-<unset>} for ${REPO:-<unset>}. Select the project's MergeMill.conf with MERGEMILL_CONF." >&2
+  exit 1
+fi
+# Display status using the same project configuration.
+"$SCRIPT_DIR/status.sh" "$issue"
 for _req in REPO REPO_OWNER PROJECT_ID; do
   [[ -n "${!_req:-}" ]] || { echo "refusing recovery: ${_req} is unset" >&2; exit 1; }
 done
@@ -39,8 +40,9 @@ _PID_PROBE_DIR_MODE=--read-only
 # failure (2). Resolve the PR first because the provider may paginate. Check
 # issue state and lease after that lookup, as close to the edit as possible.
 recovery_candidate() {
-  local pr pr_read=true task state conflict lease_rc=0
+  local pr pr_read=true number task state conflict lease grace_rc=0
   pr="$(fetch_pr_for_issue "$issue" "number,state" 2>/dev/null)" || pr_read=false
+  is_within_grace_period "$issue" 2>/dev/null || grace_rc=$?
   if ! task="$(itp_read_task "$issue" state,labels 2>/dev/null)" ||
      ! state="$(jq -er 'select((.labels | type == "array" and all(.[]; type == "string"))
           and (.state == "OPEN" or .state == "CLOSED")) | .state' <<<"$task")"; then
@@ -60,23 +62,33 @@ recovery_candidate() {
   if [[ -n "$conflict" ]]; then
     echo "in-progress conflicts with $conflict"; return 1
   fi
-  pid_alive issue "$issue" >/dev/null 2>&1 || lease_rc=$?
-  if [[ "$PID_ALIVE_LAST_VERDICT" == UNKNOWN ]] || (( lease_rc > 1 )); then
-    echo "could not verify dev lease"; return 2
-  elif (( lease_rc == 0 )); then
-    echo "dev lease is still alive"; return 1
-  elif [[ "$PID_ALIVE_LAST_VERDICT" == DEFERRED ]]; then
-    echo "dev dispatch was deferred"; return 1
-  fi
   if [[ "$pr_read" != true ]]; then
     echo "could not read linked PR"; return 2
   fi
   if [[ -z "$pr" ]]; then
     echo "no linked PR"; return 1
   fi
-  jq -er 'select(.state == "OPEN") | .number | numbers | select(. > 0 and . == floor)' <<<"$pr" || {
+  number="$(jq -er 'select(.state == "OPEN") | .number | numbers | select(. > 0 and . == floor)' <<<"$pr")" || {
     echo "could not read linked PR number and open state"; return 2
   }
+  if (( grace_rc == 0 )); then
+    echo "within dispatch grace period"; return 1
+  elif (( grace_rc != 1 )); then
+    echo "could not verify dispatch grace period"; return 2
+  fi
+  lease="$(wrapper_lease_status issue "$issue")"
+  case "$lease" in
+    alive) echo "dev lease is still alive"; return 1 ;;
+    deferred) echo "dev dispatch was deferred"; return 1 ;;
+    dead) ;;
+    *) echo "could not verify dev lease"; return 2 ;;
+  esac
+  if _dispatch_marker_recent "$issue"; then
+    echo "recent dispatch marker for issue #$issue"; return 1
+  elif (( $? != 1 )); then
+    echo "could not verify dispatch marker"; return 2
+  fi
+  printf '%s\n' "$number"
 }
 
 if decision="$(recovery_candidate)"; then
