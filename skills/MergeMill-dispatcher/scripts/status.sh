@@ -181,6 +181,21 @@ _next_action() {
     fi
     return
   fi
+  # A just-dispatched wrapper may not have written its lease. Probe the
+  # local marker first so a hit doesn't need another provider read.
+  if { has_label in-progress && [[ "$DEV_ALIVE" == no ]]; } ||
+     { has_label reviewing && [[ "$REVIEW_ALIVE" == no ]]; }; then
+    if _dispatch_marker_recent "$ISSUE_NUMBER"; then
+      echo "Step 5: recent dispatch marker — allow the wrapper to start."; return
+    elif (( $? != 1 )); then
+      echo "Step 5: dispatch marker unreadable — startup state unknown."; return
+    fi
+    if is_within_grace_period "$ISSUE_NUMBER" 2>/dev/null; then
+      echo "Step 5: within dispatch grace period — allow the wrapper to start."; return
+    elif (( $? != 1 )); then
+      echo "Step 5: dispatch history unreadable — startup state unknown."; return
+    fi
+  fi
   if has_label reviewing; then
     if [[ "$REVIEW_ALIVE" == unknown ]]; then
       echo "review wrapper liveness unknown — inspect the lease before predicting a transition."

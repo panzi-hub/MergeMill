@@ -51,6 +51,7 @@ cat > "$BIN/gh" <<'GH'
 #!/bin/bash
 echo "gh $*" >> "${GH_CALLS:-/dev/null}"
 fixture="${GH_FIXTURE:-}"
+if [[ "$1 $2" == 'api --paginate' ]]; then echo '[[]]'; exit 0; fi
 # Parse out a -q expression if present (legacy pre-W1c1 pr-list path).
 q=""; want=""
 args=("$@")

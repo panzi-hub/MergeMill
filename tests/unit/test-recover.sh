@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the operator entry point, including status.sh, the real lease probe,
-# PR linkage and the transition event writer. Only the GitHub transport is fake.
+# PR linkage and the transition event writer, with local GitHub and SSM fixtures.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -169,11 +169,13 @@ rm "$lease/issue-42.pid" "$lease/issue-42.heartbeat"
 marker="$lease/dispatch-marker-42-dev-new"
 mkdir "$marker"
 refused 0 'recent dispatch marker' 42
+[[ "$output" == *'Step 5: recent dispatch marker'* && "$output" != *'declare dev crash'* ]]
 [[ -d "$marker" && ! -e "$lease/issue-42.pid" ]]
 touch -t 200101010000 "$marker"
 token_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 jq -cn --arg ts "$token_time" '[[{body:("<!-- dispatcher-token: abc at " + $ts + " mode=dev-new -->")}]]' > "$FIXTURES/comments"
 refused 0 'dispatch grace period' 42
+[[ "$output" == *'Step 5: within dispatch grace period'* && "$output" != *'declare dev crash'* ]]
 touch "$FIXTURES/comments-error"
 refused 1 'could not verify dispatch grace period' 42
 rm "$FIXTURES/comments-error"
@@ -187,6 +189,62 @@ printf '%s\n' EXECUTION_BACKEND=remote-aws-ssm REMOTE_LIVENESS_CHECK_DISABLE=tru
 refused 1 'could not verify dev lease' 42
 run_cli "$root/scripts/status.sh" 42 --json | jq -e \
   '.stale.dev_pid_alive == null and .stale.review_pid_alive == null and (.next_action | contains("unknown"))' >/dev/null
+
+# Execute the complete command generated for AWS on an isolated wrapper host.
+# Replace only SSM transport and sudo/login. The driver, shell command, PID
+# and heartbeat paths, diagnostics, and recovery decision all stay real.
+cat >> "$conf" <<'CONF'
+REMOTE_LIVENESS_CHECK_DISABLE=false
+export SSM_INSTANCE_ID=i-test SSM_REMOTE_PROJECT_DIR=/tmp/fixture SSM_REMOTE_PROJECT_ID=remote
+export SSM_REMOTE_USER=fixture SSM_REMOTE_SHELL=sh
+CONF
+remote="$FIXTURES/remote/MergeMill-remote"
+mkdir -p "$remote" "$FIXTURES/probe-bin"
+cat > "$tmp/bin/aws" <<'AWS'
+#!/usr/bin/env bash
+set -eu
+case "$2" in
+  send-command)
+    while [[ "$1" != --parameters ]]; do shift; done
+    jq -er '.commands[0]' <<<"$2" > "$FIXTURES/command"
+    sudo() {
+      [[ "$1 $2 $3 $4 $5" == '-u fixture sh -l -c' && $# == 6 ]] || return 1
+      XDG_RUNTIME_DIR="$FIXTURES/remote" PATH="$FIXTURES/probe-bin:$PATH" /bin/sh -c "$6"
+    }
+    if out="$(. "$FIXTURES/command")"; then state=Success; else state=Failed; fi
+    jq -cn --arg out "$out" --arg state "$state" '{Status:$state,StandardOutputContent:$out}' > "$FIXTURES/invocation"
+    echo '{"Command":{"CommandId":"local-test"}}' ;;
+  get-command-invocation) cat "$FIXTURES/invocation" ;;
+  *) exit 1 ;;
+esac
+AWS
+chmod +x "$tmp/bin/aws"
+touch "$remote/issue-42.heartbeat"
+refused 0 'dev lease is still alive' 42
+touch -t 200101010000 "$remote/issue-42.heartbeat"
+expect 0 'in-progress -> pending-review (PR #81)' 42
+no_writes
+cat > "$FIXTURES/probe-bin/stat" <<'STUB'
+#!/bin/sh
+echo 'partial stat output'
+exit 1
+STUB
+chmod +x "$FIXTURES/probe-bin/stat"
+refused 1 'could not verify dev lease' 42
+run_cli "$root/scripts/status.sh" 42 --json | jq -e \
+  '.stale.dev_pid_alive == null and .stale.review_pid_alive == false and (.next_action | contains("unknown"))' >/dev/null
+rm "$FIXTURES/probe-bin/stat" "$remote/issue-42.heartbeat"
+expect 0 'in-progress -> pending-review (PR #81)' 42
+no_writes
+echo 2147483647 > "$remote/issue-42.pid"
+touch -t 200101010000 "$remote/issue-42.pid"
+expect 0 'in-progress -> pending-review (PR #81)' 42
+no_writes
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$FIXTURES/probe-bin/cat"
+chmod +x "$FIXTURES/probe-bin/cat"
+refused 1 'could not verify dev lease' 42
+touch "$remote/issue-42.heartbeat"
+refused 0 'dev lease is still alive' 42
 conf="$tmp/MergeMill.conf"
 
 # A body mention alone is not a linked PR.

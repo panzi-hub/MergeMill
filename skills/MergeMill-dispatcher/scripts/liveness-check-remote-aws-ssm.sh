@@ -47,9 +47,8 @@
 #   defer marker is IGNORED ENTIRELY, falling straight through to the
 #   ALIVE/DEAD tiers below — a stale defer from a PRIOR attempt must never
 #   shadow whatever this attempt's real PID-file/heartbeat state says,
-#   even if that state says DEAD. An inconclusive comparison (attempt
-#   marker missing/unstattable) also falls through — never trusts a
-#   defer marker it cannot freshness-check.
+#   even if that state says DEAD. An absent attempt marker uses the
+#   legacy bounded-age rule. An unreadable marker gives an indeterminate probe.
 # DEFER_MARKER_MAX_AGE_SECONDS (default 900s) is retained ONLY as a
 #   secondary sanity ceiling for the case where the freshness comparison
 #   itself is unavailable (the attempt marker is missing — e.g. a
@@ -183,9 +182,8 @@ DEFER_MAX_AGE="${DEFER_MARKER_MAX_AGE_SECONDS:-900}"
 # ---------------------------------------------------------------------------
 # `set -u` forces an explicit failure on undefined-var typos so a partial
 # probe failure produces `DEAD` only when ALL tiers genuinely missed.
-# Each I/O call (cat, stat, pgrep, kill -0) keeps `2>/dev/null || true`
-# so a transient OS error during one probe doesn't synthesize a false
-# DEAD verdict.
+# A positive signal is enough for ALIVE. An unreadable lease leaves the
+# result indeterminate when no other tier establishes liveness.
 #
 # Verdict order (checked top to bottom, first match wins): DEFERRED
 # (back-pressure gate refusal marker, [Lane-GC PR-6 / INV-119]) → kill -0 →
@@ -229,7 +227,7 @@ HBFILE="\${DIR}/\${KIND}-\${N}.heartbeat"
 # attempt marker is written FIRST, the defer marker moments later, both
 # inside the SAME script run - at 1-second stat granularity the two
 # routinely share an identical mtime, so a strict newer-than test would
-# incorrectly treat THIS run's own defer as already-stale the instant it
+# incorrectly treat the current defer as already stale the instant it
 # is written) - AND (b) it is still within DEFER_MARKER_MAX_AGE_SECONDS
 # of "now" - this
 # second bound is NOT merely a fallback for a missing attempt marker: it
@@ -238,16 +236,17 @@ HBFILE="\${DIR}/\${KIND}-\${N}.heartbeat"
 # issue automatically, condition (a) alone would hold indefinitely once
 # the box has been under pressure even ONCE, and DEFERRED would never
 # expire into the existing crash-declare -> pending-dev -> retry recovery
-# cycle that (b) preserves. An inconclusive freshness comparison (attempt
-# marker missing/unstattable — e.g. a pre-upgrade wrapper host) degrades
+# cycle that (b) preserves. A missing attempt marker on a pre-upgrade host degrades
 # condition (a) to vacuously true, leaving (b) as the sole gate — the
 # exact pre-fix bare-age-window behavior, now scoped to the one case it
 # was always meant to cover.
 if [ -f "\$DEFER_MARKER" ] && [ ! -L "\$DEFER_MARKER" ]; then
-  DEFER_M=\$(stat -c %Y "\$DEFER_MARKER" 2>/dev/null || stat -f %m "\$DEFER_MARKER" 2>/dev/null || echo "")
+  DEFER_M=\$(stat -c %Y "\$DEFER_MARKER" 2>/dev/null) || DEFER_M=\$(stat -f %m "\$DEFER_MARKER" 2>/dev/null) || exit 2
+  case "\${DEFER_M#-}" in (""|*[!0-9]*) exit 2 ;; esac
   ATTEMPT_M=""
   if [ -f "\$ATTEMPT_MARKER" ] && [ ! -L "\$ATTEMPT_MARKER" ]; then
-    ATTEMPT_M=\$(stat -c %Y "\$ATTEMPT_MARKER" 2>/dev/null || stat -f %m "\$ATTEMPT_MARKER" 2>/dev/null || echo "")
+    ATTEMPT_M=\$(stat -c %Y "\$ATTEMPT_MARKER" 2>/dev/null) || ATTEMPT_M=\$(stat -f %m "\$ATTEMPT_MARKER" 2>/dev/null) || exit 2
+    case "\${ATTEMPT_M#-}" in (""|*[!0-9]*) exit 2 ;; esac
   fi
   if [ -n "\$DEFER_M" ]; then
     DEFER_NOW=\$(date -u +%s)
@@ -264,21 +263,44 @@ if [ -f "\$DEFER_MARKER" ] && [ ! -L "\$DEFER_MARKER" ]; then
   fi
 fi
 
-PID=\$(cat "\$PIDFILE" 2>/dev/null || true)
+# A failed directory traversal also makes both file-existence tests false.
+# Only treat missing lease files as absent under a searchable ancestor.
+parent="\$DIR"
+while [ ! -e "\$parent" ] && [ ! -L "\$parent" ]; do
+  parent=\$(dirname "\$parent") || exit 2
+done
+[ -d "\$parent" ] && [ -x "\$parent" ] && [ ! -L "\$DIR" ] || exit 2
 
-if [ -n "\$PID" ] && kill -0 "\$PID" 2>/dev/null; then echo ALIVE; exit 0; fi
-
-if [ -n "\$PID" ] && command -v pgrep >/dev/null 2>&1 && pgrep -g "\$PID" >/dev/null 2>&1; then
-  echo ALIVE; exit 0
+unknown=0
+if [ -f "\$PIDFILE" ] && [ ! -L "\$PIDFILE" ]; then
+  if PID=\$(cat "\$PIDFILE" 2>/dev/null); then
+    case "\$PID" in
+      (""|0*|*[!0-9]*) unknown=1 ;;
+      (*)
+        if kill -0 "\$PID" 2>/dev/null; then echo ALIVE; exit 0; fi
+        if command -v pgrep >/dev/null 2>&1; then
+          if pgrep -g "\$PID" . >/dev/null 2>&1; then echo ALIVE; exit 0
+          elif [ "\$?" -ne 1 ]; then unknown=1
+          fi
+        fi ;;
+    esac
+  else
+    unknown=1
+  fi
 fi
 
-NOW=\$(date -u +%s)
+NOW=\$(date -u +%s) || exit 2
 THR=\$((HBI * 3))
 for f in "\$PIDFILE" "\$HBFILE"; do
-  [ -f "\$f" ] && [ ! -L "\$f" ] || continue
-  M=\$(stat -c %Y "\$f" 2>/dev/null || echo "")
-  [ -n "\$M" ] && [ \$((NOW - M)) -lt "\$THR" ] && { echo ALIVE; exit 0; }
+  if [ -L "\$f" ] || { [ -e "\$f" ] && [ ! -f "\$f" ]; }; then
+    unknown=1; continue
+  fi
+  [ -f "\$f" ] && [ "\$THR" -gt 0 ] || continue
+  M=\$(stat -c %Y "\$f" 2>/dev/null) || M=\$(stat -f %m "\$f" 2>/dev/null) || { unknown=1; continue; }
+  case "\${M#-}" in (""|*[!0-9]*) unknown=1; continue ;; esac
+  [ \$((NOW - M)) -lt "\$THR" ] && { echo ALIVE; exit 0; }
 done
+[ "\$unknown" -eq 0 ] || exit 2
 echo DEAD
 EOF
 )

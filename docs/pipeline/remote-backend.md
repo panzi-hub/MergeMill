@@ -99,7 +99,11 @@ equivalent of [INV-29]'s three-tier check on Box B:
 3. PID-file mtime within `HEARTBEAT_INTERVAL_SECONDS * 3`.
 4. Heartbeat sibling mtime within the same threshold ([INV-29]).
 
-Print `ALIVE` if any tier fires; print `DEAD` only when all four miss.
+The wrapper host reports `ALIVE` for a live PID, process group or fresh lease.
+Missing or expired lease files allow a `DEAD` result. If the PID cannot be
+read or the mtime of an existing lease cannot be established, the probe
+returns indeterminate unless another tier proves liveness. The dashboard
+shows `alive=unknown` and manual recovery refuses the handoff.
 
 ### 3. Terminal-state probe transport (synchronous, probe + truncate)
 

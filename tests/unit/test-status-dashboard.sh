@@ -49,6 +49,7 @@ cat > "$BIN/gh" <<'GH'
 #!/bin/bash
 echo "gh $*" >> "${GH_CALLS:-/dev/null}"
 fixture="${GH_FIXTURE:-}"
+if [[ "$1 $2" == 'api --paginate' ]]; then echo '[[]]'; exit 0; fi
 q=""; want=""
 args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
