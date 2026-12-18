@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Exercise the operator entry point, including status.sh, the real lease probe,
+# PR linkage and the transition event writer. Only the GitHub transport is fake.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/runtime"
+export TRACE="$tmp/calls" FIXTURES="$tmp/fixtures"
+mkdir "$FIXTURES"
+
+cat > "$tmp/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  'issue view')
+    echo issue >> "$TRACE"
+    if [[ -f "$FIXTURES/issue-error" ]]; then exit 1; fi
+    if [[ -f "$FIXTURES/restarted" && $(grep -c '^issue$' "$TRACE") -gt 1 ]]; then
+      cat "$FIXTURES/restarted" > "$XDG_RUNTIME_DIR/MergeMill-preview/issue-42.pid"
+    fi
+    if [[ -f "$FIXTURES/recheck" && $(grep -c '^issue$' "$TRACE") -gt 1 ]]; then
+      cat "$FIXTURES/recheck"
+    else
+      cat "$FIXTURES/issue"
+    fi ;;
+  'api graphql')
+    [[ "$*" != *mutation* ]] || { echo mutation >> "$TRACE"; exit 1; }
+    echo pr >> "$TRACE"
+    [[ ! -f "$FIXTURES/pr-error" ]] || exit 1
+    if [[ -f "$FIXTURES/recheck-pr" && $(grep -c '^pr$' "$TRACE") -gt 1 ]]; then
+      cat "$FIXTURES/recheck-pr"
+    else
+      cat "$FIXTURES/pr"
+    fi ;;
+  'api --paginate')
+    [[ "${*: -1}" == 'repos/demo/repo/issues/42/comments' ]] || exit 1
+    echo '[[]]' ;;
+  'issue edit')
+    echo "$*" >> "$TRACE"
+    [[ ! -f "$FIXTURES/edit-error" ]] ;;
+  *) echo "unexpected $*" >> "$TRACE"; exit 1 ;;
+esac
+STUB
+chmod +x "$tmp/bin/gh"
+
+cat > "$tmp/MergeMill.conf" <<'CONF'
+PROJECT_ID=default
+REPO=demo/repo
+REPO_OWNER=demo
+CONF
+lease="$tmp/runtime/MergeMill-preview"
+events="$tmp/state/state-events/issue-42.jsonl"
+
+expect() {
+  local expected_rc="$1" needle="$2"
+  shift 2
+  local rc=0
+  : > "$TRACE"
+  output="$(env -i PATH="$tmp/bin:$PATH" HOME="$tmp" MERGEMILL_CONF="$tmp/MergeMill.conf" \
+    XDG_RUNTIME_DIR="$tmp/runtime" MERGEMILL_STATE_DIR="$tmp/state" \
+    TRACE="$TRACE" FIXTURES="$FIXTURES" \
+    "$root/scripts/recover.sh" "$@" 2>&1)" || rc=$?
+  if [[ "$rc" != "$expected_rc" || "$output" != *"$needle"* ]]; then
+    printf 'FAIL %s: expected rc=%s and "%s", got rc=%s\n%s\n' "$*" "$expected_rc" "$needle" "$rc" "$output" >&2
+    exit 1
+  fi
+  if grep -Eq '^(unexpected|mutation)' "$TRACE"; then cat "$TRACE" >&2; exit 1; fi
+  printf 'PASS %s (%s)\n' "$*" "$needle"
+}
+no_writes() {
+  if grep -q '^issue edit' "$TRACE" || [[ -e "$events" ]]; then
+    echo 'unexpected transition' >&2
+    exit 1
+  fi
+}
+issue_json() {
+  jq -cn --arg state "$1" --arg label "$2" '{state:$state,title:"task",labels:[{name:$label}]}'
+}
+pr_response() {
+  jq -cn --argjson nodes "$1" \
+    '{data:{repository:{pullRequests:{nodes:$nodes,pageInfo:{hasNextPage:false,endCursor:null}}}}}'
+}
+issue_json OPEN in-progress > "$FIXTURES/issue"
+linked='[{"number":81,"state":"OPEN","closingIssuesReferences":{"nodes":[{"number":42}]}}]'
+pr_response "$linked" > "$FIXTURES/pr"
+
+expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
+[[ "$output" == *'project: preview'* && "$output" == *'dry-run: no state was changed'* ]]
+no_writes
+[[ ! -e "$lease" && ! -e "$tmp/state" ]]
+
+mkdir -m 750 "$lease"
+echo "$$" > "$lease/issue-42.pid"
+touch -t 200101010000 "$lease/issue-42.pid"
+expect 0 'dev lease is still alive' --project preview 42
+no_writes
+mode="$(stat -c '%a' "$lease" 2>/dev/null || stat -f '%Lp' "$lease")"
+[[ "$mode" == 750 ]]
+expect 1 'dev lease is still alive' --apply 42 --project preview
+no_writes
+
+# An exited PID is insufficient while either heartbeat tier is fresh.
+echo 2147483647 > "$lease/issue-42.pid"
+expect 0 'dev lease is still alive' 42 --project preview
+touch -t 200101010000 "$lease/issue-42.pid"
+touch "$lease/issue-42.heartbeat"
+expect 0 'dev lease is still alive' 42 --project preview
+no_writes
+touch -t 200101010000 "$lease/issue-42.heartbeat"
+expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
+no_writes
+
+# A body mention alone is not a linked PR.
+pr_response '[{"number":13,"state":"OPEN","body":"mentions #42"}]' > "$FIXTURES/pr"
+expect 0 'no linked PR' 42 --project preview
+no_writes
+expect 1 'no linked PR' 42 --project preview --apply
+no_writes
+
+issue_json CLOSED in-progress > "$FIXTURES/issue"
+expect 0 'issue is terminal (CLOSED)' 42 --project preview
+no_writes
+pr_response "$linked" > "$FIXTURES/pr"
+expect 1 'issue is terminal (CLOSED)' 42 --apply --project preview
+no_writes
+issue_json OPEN 'was in-progress once' > "$FIXTURES/issue"
+expect 0 'issue is not in-progress' 42 --project preview
+no_writes
+expect 1 'issue is not in-progress' 42 --apply --project preview
+no_writes
+jq -cn '{state:"OPEN",labels:[{name:"in-progress"},{name:"approved"}]}' > "$FIXTURES/issue"
+expect 1 'in-progress conflicts with approved' 42 --apply --project preview
+no_writes
+
+# A valid status display must never authorize a later stale edit.
+issue_json OPEN in-progress > "$FIXTURES/issue"
+issue_json CLOSED in-progress > "$FIXTURES/recheck"
+expect 1 'issue is terminal (CLOSED)' 42 --apply --project preview
+[[ "$output" == *'state: OPEN'* ]]
+no_writes
+rm "$FIXTURES/recheck"
+echo '{}' > "$FIXTURES/recheck"
+expect 1 'could not read issue #42 state and labels' --apply 42 --project preview
+no_writes
+rm "$FIXTURES/recheck"
+pr_response '[]' > "$FIXTURES/recheck-pr"
+expect 1 'no linked PR' 42 --apply --project preview
+[[ "$output" == *'open PR:       #81'* ]]
+no_writes
+rm "$FIXTURES/recheck-pr"
+echo "$$" > "$FIXTURES/restarted"
+expect 1 'dev lease is still alive' --apply 42 --project preview
+no_writes
+rm "$FIXTURES/restarted" "$lease/issue-42.pid"
+
+# An unsafe PID directory must not be repaired or mistaken for a dead lease.
+mv "$lease" "$tmp/real-lease"
+ln -s "$tmp/real-lease" "$lease"
+expect 1 'could not verify dev lease' 42 --project preview
+no_writes
+expect 1 'could not verify dev lease' 42 --apply --project preview
+no_writes
+rm "$lease"
+mv "$tmp/real-lease" "$lease"
+
+touch "$FIXTURES/pr-error"
+expect 1 'could not read linked PR' 42 --project preview
+no_writes
+expect 1 'could not read linked PR' 42 --project preview --apply
+no_writes
+rm "$FIXTURES/pr-error"
+touch "$FIXTURES/issue-error"
+expect 5 'issue #42 not found or unreadable' 42 --project preview
+no_writes
+rm "$FIXTURES/issue-error"
+
+expect 2 'issue must be numeric' nope
+expect 2 'unknown option' --unknown
+expect 2 'unexpected argument' 42 43
+expect 0 'Usage:' --help
+touch "$FIXTURES/edit-error"
+expect 1 'transition was not applied' --project preview --apply 42
+[[ ! -e "$events" ]]
+rm "$FIXTURES/edit-error"
+expect 0 'recovery applied: issue #42 moved in-progress -> pending-review (PR #81)' --project preview 42 --apply
+[[ "$(grep '^issue edit' "$TRACE")" == 'issue edit 42 --repo demo/repo --remove-label in-progress --add-label pending-review' ]]
+jq -se 'length == 1 and (.[0] | .issue == 42 and .remove == "in-progress" and .add == "pending-review")' "$events" >/dev/null

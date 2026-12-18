@@ -2649,13 +2649,19 @@ release_dispatch_marker() {
 
 # Resolve the PID file path for this issue+kind. Centralized so pid_alive
 # and get_pid stay in lockstep with the wrapper-side path scheme.
-# Echoes the path (or empty string if pid_dir_for_project fails — the
-# callers already treat "no PID file" as "DEAD" so a soft failure here is
-# safe and matches the prior /tmp behavior on filesystem errors).
+# Operator reports set --read-only so a probe cannot create the PID directory
+# or repair permissions. Dispatcher callers retain normal directory setup.
+_PID_PROBE_DIR_MODE=""
 _pid_file_for() {
-  local kind="$1" issue_num="$2" dir
-  dir=$(pid_dir_for_project 2>/dev/null) || return 0
-  echo "${dir}/${kind}-${issue_num}.pid"
+  local kind="$1" issue_num="$2" dir base file
+  dir=$(pid_dir_for_project "$_PID_PROBE_DIR_MODE" 2>/dev/null) || return 1
+  base="${dir}/${kind}-${issue_num}"
+  if [[ "$_PID_PROBE_DIR_MODE" == --read-only ]]; then
+    for file in "$base.pid" "$base.heartbeat"; do
+      [[ ! -L "$file" && ( ! -e "$file" || ( -f "$file" && -r "$file" ) ) ]] || return 1
+    done
+  fi
+  echo "$base.pid"
 }
 
 # Returns 0 if the wrapper PID for this issue+kind is alive, 1 otherwise.
@@ -2872,6 +2878,7 @@ pid_alive() {
         # `_remote_pid_alive_query`, because that function's stdout
         # is captured via `$(...)` (a subshell) — counter mutations
         # there would die with the subshell. (TC-RPA-008/009)
+        PID_ALIVE_LAST_VERDICT="UNKNOWN"
         _REMOTE_LIVENESS_DEGRADED_COUNT=$((_REMOTE_LIVENESS_DEGRADED_COUNT + 1))
         # Emit WARN on the 1st indeterminate tick AND every 10th
         # thereafter (counts 1, 10, 20, 30, ...). Frequent enough to
@@ -2888,7 +2895,10 @@ pid_alive() {
     esac
   fi
 
-  pid_file=$(_pid_file_for "$kind" "$issue_num")
+  pid_file=$(_pid_file_for "$kind" "$issue_num") || {
+    PID_ALIVE_LAST_VERDICT="UNKNOWN"
+    return 1
+  }
   [ -n "$pid_file" ] || return 1
   hb_file="${pid_file%.pid}.heartbeat"
   pid=$(cat "$pid_file" 2>/dev/null || echo "")
@@ -2932,7 +2942,7 @@ pid_alive() {
 get_pid() {
   local kind="$1" issue_num="$2"
   local pid_file
-  pid_file=$(_pid_file_for "$kind" "$issue_num")
+  pid_file=$(_pid_file_for "$kind" "$issue_num") || return 0
   [ -n "$pid_file" ] && cat "$pid_file" 2>/dev/null || echo ""
 }
 

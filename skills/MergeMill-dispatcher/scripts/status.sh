@@ -129,6 +129,7 @@ command -v jq >/dev/null 2>&1 || {
 source "${LIB_DIR}/lib-run-artifacts.sh" 2>/dev/null || true
 # shellcheck source=lib-dispatch.sh
 source "${LIB_DIR}/lib-dispatch.sh"
+_PID_PROBE_DIR_MODE=--read-only
 
 MAX_RETRIES="${MAX_RETRIES:-3}"
 # A run dir with no end marker older than this many seconds is treated as an

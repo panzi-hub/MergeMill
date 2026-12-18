@@ -145,6 +145,36 @@ found. Secrets are never included.
 | `pending-dev`, retry `≥ MAX_RETRIES` | retry budget spent | Step 4 marks `stalled` — operator must intervene |
 | `approved` + `no-auto-close` | review passed, merge gated | none — operator merges manually |
 
+### Previewing a manual recovery
+
+`recover.sh` prints the status dashboard followed by the decision for a manual
+handoff. Run it with the issue number. Use the same optional `--project`
+override when applying the recovery.
+
+```bash
+bash scripts/recover.sh 42 --project my-project
+```
+
+An eligible preview names the issue, label change and linked open PR. For example,
+`Issue #42 would move in-progress -> pending-review (PR #81)`. The issue must
+be open and carry `in-progress`. The handoff refuses the conflicting labels
+`approved`, `stalled`, `pending-dev` and `reviewing`. The development wrapper
+must have no live PID or fresh heartbeat. PR lookup uses the dispatcher's
+closing-reference and branch-name rules.
+
+A preview can also report a reason such as `dev lease is still alive`,
+`no linked PR`, or `issue is terminal (CLOSED)`. Both a plan and a confirmed
+refusal exit 0. An unreadable issue, an inconclusive lease probe or a failed
+lookup needed for the decision exits nonzero. The preview leaves issue labels,
+comments, local lease files, directory permissions and transition events untouched.
+
+To apply the handoff, run `bash scripts/recover.sh 42 --project my-project --apply`.
+It checks the PR, issue and dev lease again after displaying status. A refusal
+or failed edit exits nonzero. A successful edit swaps `in-progress` for
+`pending-review` and uses the standard transition event writer. The provider
+reads and label edit are separate requests, so another actor can still change
+the issue between the final check and the edit.
+
 ### Terminal-state cleanup
 
 A development wrapper may finish after another process has closed the issue or
