@@ -41,7 +41,9 @@ MergeMill 是一个只支持 macOS 的自动化开发流水线，将 Issue 转�
 
 #### 在 Mac 上从模板跑出第一个 PR
 
-使用一个你能管理的私有 GitHub 仓库和你信任的 Issue。下面以 Claude Code 为例。需要一台保持唤醒的 Mac、Homebrew、可提交和推送的 Git 身份，以及一个已登录、有可用模型额度的本地开发 Agent。其他 CLI 的参数见 [Agent CLI 支持矩阵](docs/agent-clis.md)。
+下面用 OpenCode 在私有 GitHub 仓库完成开发和审查。先准备一台能保持唤醒的 Mac、Homebrew，以及能创建私有仓库和推送分支的 GitHub 账号。后面的命令在同一个终端执行。[Homebrew](https://brew.sh/)
+
+**1. 安装工具并登录。**
 
 ```bash
 brew install bash coreutils util-linux git gh jq shellcheck
@@ -49,13 +51,20 @@ export PATH="$(brew --prefix bash)/bin:$(brew --prefix coreutils)/libexec/gnubin
 bash --version | head -1
 command -v flock setsid timeout
 git var GIT_AUTHOR_IDENT
-gh api user --jq .login
-claude -p 'Reply READY'
+gh auth status
 ```
 
-使用 Homebrew Bash 5（至少 4.3），并让本终端启动的子进程也能在 PATH 中找到它。util-linux 提供支持 `-w` 的 `flock` 和 `setsid`。首次在此 Mac 使用 Git 时先设置 `git config --global user.name` 和 `user.email` 的值。GitHub 尚未登录时运行 `gh auth login --hostname github.com --git-protocol https`，再用 `gh auth setup-git` 配置 HTTPS 推送。安装并登录 Claude Code 后，确认上面的探针返回 READY。[Homebrew](https://brew.sh/) · [Claude Code 安装](https://code.claude.com/docs/en/setup)
+开发和审查脚本需要 Bash 4.3 或更高版本。上面的 PATH 会选用 Homebrew Bash，并让子进程找到 `flock`、`setsid` 和 `timeout`。如果 Git 没有提交身份，先设置 `git config --global user.name` 和 `git config --global user.email`。如果 GitHub 尚未登录，运行 `gh auth login --hostname github.com --git-protocol https`，然后用 `gh auth setup-git` 配置 HTTPS 推送。
 
-**1. 从空目录创建私有仓库。** 将 `my-project` 换成自己账户中尚未使用的名称。模板已包含 skills、hooks 和 scripts。
+```bash
+brew install opencode
+opencode auth login
+opencode models
+```
+
+登录你的模型提供方，从 `opencode models` 输出中选一个账户可用的完整模型 ID，下一步配置时会用到。使用 Claude Code 的读者可跳过这三条 OpenCode 命令，按下方的 Claude 选项配置。[OpenCode 安装包](https://formulae.brew.sh/formula/opencode) · [Agent CLI 支持矩阵](docs/agent-clis.md)
+
+**2. 创建私有仓库并配置项目。** 将 `my-project` 换成自己账户里尚未使用的仓库名。`--clone` 会把新仓库下载到本地，模板已包含 skills、hooks 和 scripts。
 
 ```bash
 gh repo create my-project --private --template panzi-hub/MergeMill --clone
@@ -65,23 +74,40 @@ pwd -P
 cp scripts/MergeMill.conf.example scripts/MergeMill.conf
 ```
 
-Claude Code 用户可用 `claude plugin list` 检查模板用于本地代码简化与推送前审查的两个插件。若缺少某项，在克隆目录中安装对应插件：
+编辑刚复制的 `scripts/MergeMill.conf`，在文件中修改下列字段。`PROJECT_ID` 要在这台 Mac 上唯一。`REPO` 填上方输出的仓库全名，`REPO_OWNER` 与 `REPO_NAME` 填斜杠前后的两部分，`PROJECT_DIR` 填 `pwd -P` 的结果。把两个 `provider/model` 都换成刚才选的模型 ID。Git 会忽略这份本机配置。
+
+```bash
+PROJECT_ID="my-project"
+REPO="your-account/my-project"
+REPO_OWNER="your-account"
+REPO_NAME="my-project"
+PROJECT_DIR="/absolute/path/to/my-project"
+GH_AUTH_MODE="token"
+AGENT_CMD="opencode"
+AGENT_DEV_MODEL="provider/model"
+AGENT_REVIEW_MODEL="provider/model"
+REVIEW_BOTS=""
+E2E_ENABLED="false"
+```
+
+<details>
+<summary>改用 Claude Code</summary>
+
+安装并登录 Claude Code，运行 `claude -p 'Reply READY'` 可用一次模型调用验证非交互登录。保留示例配置中的 Claude 模型设置。这个可信示例可使用 `AGENT_CMD="claude"`、`AGENT_PERMISSION_MODE="acceptEdits"` 和 `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"`，允许 Agent 在本机执行 shell 命令。用 `claude plugin list` 检查模板用于代码简化与推送前审查的两个插件，按需在项目目录安装。[Claude Code 安装](https://code.claude.com/docs/en/setup)
 
 ```bash
 claude plugin install code-simplifier@claude-plugins-official
 claude plugin install pr-review-toolkit@claude-plugins-official
 ```
 
-**2. 编辑 `scripts/MergeMill.conf`。** 将 `REPO` 设为上方输出的 `owner/my-project`，`REPO_OWNER` 和 `REPO_NAME` 分别填斜杠前后的部分。`PROJECT_ID` 填本机唯一的名称，`PROJECT_DIR` 填 `pwd -P` 的绝对路径。保留 `GH_AUTH_MODE="token"` 以复用现有的 gh 登录，`REVIEW_BOTS=""` 和 `E2E_ENABLED="false"` 可在没有外部审查 bot 和预览部署的情况下运行。
+</details>
 
-对这个可信示例，Claude 可以使用 `AGENT_CMD="claude"`、`AGENT_PERMISSION_MODE="acceptEdits"` 和 `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"`。这会允许无人值守 Agent 在本机执行 shell 命令。配置是本机文件，Git 会忽略它。
-
-**3. 创建示例 Issue 并调度一次。**
+**3. 派发一张任务。** 在项目根目录执行下面的命令。前两行检查配置并创建标签，最后一行启动真实 Agent，会使用所选模型的额度。MergeMill 会在任务的工作区自动拉起 OpenCode。
 
 ```bash
 bash -n scripts/MergeMill.conf
 bash scripts/setup-labels.sh
-gh issue create --label MergeMill --label no-auto-close \
+issue_url=$(gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
   --body '## Requirements
 
@@ -90,24 +116,40 @@ gh issue create --label MergeMill --label no-auto-close \
 
 ## Acceptance criteria
 
-On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.'
+On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.')
+issue_number=${issue_url##*/}
 bash scripts/dispatcher-tick.sh
 ```
 
-在这个新仓库中，示例为 #1。`Dispatched dev-new for issue #1` 表示后台开发已启动。运行下面两条只读命令查看进度，直到第二条列出 Agent 创建的 PR 链接。打开 PR 查看改动并按 Issue 中的命令运行测试。先检查首个 PR，再决定是否启用后续调度。`no-auto-close` 在审查 wrapper 读到标签时请求人工合并。若标签读取失败，后续审查仍可能继续合并。
+看到 `Dispatched dev-new for issue` 表示后台开发已启动。稍后查看实际 Issue 的状态和 PR 链接：
 
 ```bash
-bash scripts/status.sh --issue 1
+bash scripts/status.sh --issue "$issue_number"
 gh pr list --state open --json number,title,url
 ```
 
-若 tick 输出 `dispatch deferred: back-pressure`，按日志中的资源指标释放容量，再运行一次 tick。需要日常调度时，可在长期使用的 checkout 中运行 `bash scripts/install-dispatcher-timer.sh`。它会为当前 macOS 用户安装或替换唯一的 `com.mergemill.dispatcher`，每 300 秒运行一次。已有其他项目使用该定时器时，首次验收只需上面的单次 tick。
+打开 PR，检出该分支并运行 `bash tests/unit/test-hello.sh` 验证交付。首次体验到这里即可。`no-auto-close` 在审查进程成功读取该标签时保留人工合并。若读取失败，后续审查仍可能继续合并。需要强制人工批准时，请在 GitHub 设置分支保护。若调度输出 `dispatch deferred: back-pressure`，按日志中的资源指标释放容量后再触发一次。
+
+#### 日常使用与停止调度
+
+确认首个 PR 后，在长期保留的项目目录安装定时器：
+
+```bash
+bash scripts/install-dispatcher-timer.sh
+launchctl print "gui/$(id -u)/com.mergemill.dispatcher"
+```
+
+Mac 保持唤醒时，每 5 分钟扫描一次。以后在 GitHub 的 **Issues → New issue** 写清需求和验收命令，打上 `MergeMill` 标签即可。`bash scripts/status.sh --all` 查看整个队列。安装器记录当前 Bash 和 PATH，同一用户再次安装会替换同名定时器。
+
+要停止后续自动派发，运行 `bash scripts/install-dispatcher-timer.sh --uninstall`。可用 `bash scripts/status.sh --all` 查看已经派发的任务。
 
 #### 向现有项目安装 skills
 
 ```bash
 npx skills add panzi-hub/MergeMill
 ```
+
+安装后按实际的 skills 目录接好 `scripts/` 和 `hooks/`，再配置本机调度器。[已有项目接入指南](docs/installation.md)
 
 | Skill | 描述 |
 |-------|------|
@@ -116,6 +158,25 @@ npx skills add panzi-hub/MergeMill
 | **MergeMill-dispatcher** | Issue 扫描器，由 macOS launchd 每 300 秒调度开发和审查 Agent |
 | **MergeMill-common** | 共享的工作流强制 hooks 和 Agent 可调用的工具脚本 |
 | **create-issue** | 结构化 Issue 创建器：模板、MergeMill 标签指导、工作区变更附件 |
+
+### 选择开发与审查 Agent
+
+`AGENT_CMD` 设置默认 CLI。`AGENT_DEV_CMD` 和 `AGENT_REVIEW_CMD` 可以分别指定开发与审查角色。项目为 Claude Code、Codex CLI、OpenCode、Kiro CLI 和 Antigravity CLI 提供适配器。各工具的模型名、权限参数和恢复会话能力不同，例如 OpenCode 可恢复已记录的会话，Kiro 的恢复路径会新建会话。[CLI 支持矩阵](docs/agent-clis.md)
+
+**用 OpenCode 做开发、Claude Code 做审查。** 在执行开发任务的机器上为 OpenCode 配置模型提供方，运行 `opencode models` 找到该账号可用的完整模型 ID。把下列值写入同一份项目配置，替换开发端原有的 Claude 专用参数。`provider/model` 是占位符。
+
+```bash
+AGENT_CMD="claude"
+AGENT_DEV_CMD="opencode"
+AGENT_DEV_MODEL="provider/model"
+AGENT_DEV_EXTRA_ARGS=""
+AGENT_REVIEW_CMD="claude"
+AGENT_REVIEW_MODEL="sonnet"
+```
+
+下次派发开发任务时，MergeMill 在任务的 worktree 中调用 `opencode run --format json`，从标准输入传入任务，并从输出保存会话 ID。因此开发端由调度器自动拉起。若两个角色都使用 OpenCode，将两端 CLI 都设为 `opencode`，并分别填写可用的 `provider/model`。[OpenCode 适配器](skills/MergeMill-dispatcher/scripts/adapters/opencode.sh)
+
+**多人审查与 E2E。** `AGENT_REVIEW_AGENTS` 可以列出多个并行给出裁决的 CLI。如果任一 Agent 明确给出 `FAIL`，任务回到开发。部分 Agent 未给出裁决时，系统记录警告，由其余可用 Agent 一致通过才可放行。`REVIEW_BOTS` 用来邀请外部 bot 提供审查意见，意见会交给裁决 Agent 阅读。需要验证真实应用时，审查阶段可配置浏览器或命令行 E2E。[审查流程](docs/pipeline/review-agent-flow.md) · [配置示例](skills/MergeMill-dispatcher/scripts/MergeMill.conf.example)
 
 ### 工作原理
 
@@ -157,6 +218,9 @@ MergeMill → in-progress → pending-review → reviewing → approved（审查
 | 跨 Agent Hook 支持 | [docs/cross-agent-hooks.md](docs/cross-agent-hooks.md) |
 | CI 工作流设置 | [docs/github-actions-setup.md](docs/github-actions-setup.md) |
 | 流水线规范 | [docs/pipeline/](docs/pipeline/) |
+| 诊断与恢复 | [docs/pipeline/debugging.md](docs/pipeline/debugging.md) |
+| 开发与贡献 | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| 版本与实测范围 | [v0.1.0 发布记录](https://github.com/panzi-hub/MergeMill/releases/tag/v0.1.0) |
 
 ---
 
@@ -187,7 +251,9 @@ It is not a finished product. Other operating systems belong in later releases. 
 
 #### Open your first PR from the template on macOS
 
-Use a private GitHub repository you can administer and an issue you trust. This example uses Claude Code. You need an awake Mac, Homebrew, a Git identity that can commit and push, and a signed-in local coding agent with available model quota. Other CLIs have their own launch settings. [Agent CLI support matrix](docs/agent-clis.md)
+This example uses OpenCode for development and review in a private GitHub repository. You need an awake Mac, Homebrew, and a GitHub account that can create a private repository and push branches. Run the steps in the same terminal. [Homebrew](https://brew.sh/)
+
+**1. Install the tools and sign in.**
 
 ```bash
 brew install bash coreutils util-linux git gh jq shellcheck
@@ -195,13 +261,20 @@ export PATH="$(brew --prefix bash)/bin:$(brew --prefix coreutils)/libexec/gnubin
 bash --version | head -1
 command -v flock setsid timeout
 git var GIT_AUTHOR_IDENT
-gh api user --jq .login
-claude -p 'Reply READY'
+gh auth status
 ```
 
-Use Homebrew Bash 5 (minimum 4.3) so child processes can find it on PATH. The util-linux keg supplies `flock` with `-w` and `setsid`. On a new Mac, set your Git name and email with `git config --global user.name` and `user.email`. Run `gh auth login --hostname github.com --git-protocol https` if you need to sign in, then `gh auth setup-git` for HTTPS pushes. Install and sign in to Claude Code and confirm the probe above returns READY. [Homebrew](https://brew.sh/) · [Claude Code setup](https://code.claude.com/docs/en/setup)
+The development and review scripts require Bash 4.3 or later. This PATH selects Homebrew Bash and makes `flock`, `setsid`, and `timeout` available to child processes. If Git has no commit identity, set `git config --global user.name` and `git config --global user.email`. If you need to sign in to GitHub, run `gh auth login --hostname github.com --git-protocol https`, then `gh auth setup-git` to configure HTTPS pushes.
 
-**1. Create a private repository from an empty directory.** Replace `my-project` with an unused name in your account. The template includes the skills, hooks and scripts.
+```bash
+brew install opencode
+opencode auth login
+opencode models
+```
+
+Sign in to your model provider. Pick a full model ID available to your account from `opencode models` for the project configuration below. Claude Code users can skip these three OpenCode commands and use the Claude option below. [Homebrew formula](https://formulae.brew.sh/formula/opencode) · [Agent CLI support matrix](docs/agent-clis.md)
+
+**2. Create and configure a private repository.** Replace `my-project` with an unused name in your account. `--clone` downloads the new repository, including the skills, hooks, and scripts.
 
 ```bash
 gh repo create my-project --private --template panzi-hub/MergeMill --clone
@@ -211,23 +284,40 @@ pwd -P
 cp scripts/MergeMill.conf.example scripts/MergeMill.conf
 ```
 
-With Claude Code, use `claude plugin list` to check the two local plugins the template uses for code simplification and pre-push review. Install any missing plugin from the clone.
+Edit these fields in `scripts/MergeMill.conf`. Choose a `PROJECT_ID` unique on this Mac. Use the printed repository name for `REPO`, its two parts for `REPO_OWNER` and `REPO_NAME`, and the absolute path from `pwd -P` for `PROJECT_DIR`. Replace both `provider/model` placeholders with the model ID you selected. Git ignores this local configuration file.
+
+```bash
+PROJECT_ID="my-project"
+REPO="your-account/my-project"
+REPO_OWNER="your-account"
+REPO_NAME="my-project"
+PROJECT_DIR="/absolute/path/to/my-project"
+GH_AUTH_MODE="token"
+AGENT_CMD="opencode"
+AGENT_DEV_MODEL="provider/model"
+AGENT_REVIEW_MODEL="provider/model"
+REVIEW_BOTS=""
+E2E_ENABLED="false"
+```
+
+<details>
+<summary>Use Claude Code instead</summary>
+
+Install Claude Code and sign in. `claude -p 'Reply READY'` checks your noninteractive login with one model call. Keep the example's Claude model settings. For this trusted task, set `AGENT_CMD="claude"`, `AGENT_PERMISSION_MODE="acceptEdits"`, and `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"` to allow the agent to execute shell commands on your Mac. Use `claude plugin list` to check the code simplification and pre-push review plugins. Install any missing plugin from the project directory. [Claude Code setup](https://code.claude.com/docs/en/setup)
 
 ```bash
 claude plugin install code-simplifier@claude-plugins-official
 claude plugin install pr-review-toolkit@claude-plugins-official
 ```
 
-**2. Edit `scripts/MergeMill.conf`.** Set `REPO` to the printed `owner/my-project`, and `REPO_OWNER` and `REPO_NAME` to the parts before and after the slash. Give `PROJECT_ID` a unique name on this Mac and set `PROJECT_DIR` to the absolute path from `pwd -P`. Keep `GH_AUTH_MODE="token"` to use your gh login, `REVIEW_BOTS=""` for a run without external review bots, and `E2E_ENABLED="false"` for a run without a preview deployment.
+</details>
 
-For this trusted example, Claude can use `AGENT_CMD="claude"`, `AGENT_PERMISSION_MODE="acceptEdits"` and `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"`. This permits the unattended agent to run shell commands on your Mac. Git ignores the local config file.
-
-**3. Create a sample issue and dispatch it once.**
+**3. Dispatch a task.** Run the following in the project directory. The first two commands check the configuration and create the labels. The final command launches a real agent and uses your selected model's quota. MergeMill starts OpenCode in the task's worktree.
 
 ```bash
 bash -n scripts/MergeMill.conf
 bash scripts/setup-labels.sh
-gh issue create --label MergeMill --label no-auto-close \
+issue_url=$(gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
   --body '## Requirements
 
@@ -236,24 +326,40 @@ gh issue create --label MergeMill --label no-auto-close \
 
 ## Acceptance criteria
 
-On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.'
+On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.')
+issue_number=${issue_url##*/}
 bash scripts/dispatcher-tick.sh
 ```
 
-In this new repository the sample is #1. When you see `Dispatched dev-new for issue #1`, the background agent has started. Run the two read-only commands below to check progress until the second prints the agent's PR URL. Open the PR to inspect the code and run the test command from the issue. Inspect this first PR before starting further dispatch or installing the timer. The `no-auto-close` label requests manual merging when the review wrapper reads it successfully. If the label read fails, a later review may still merge the PR.
+When you see `Dispatched dev-new for issue`, development is running in the background. Check the issue status and PR link after the agent has had time to work.
 
 ```bash
-bash scripts/status.sh --issue 1
+bash scripts/status.sh --issue "$issue_number"
 gh pr list --state open --json number,title,url
 ```
 
-If the tick prints `dispatch deferred: back-pressure`, free capacity for the resource named in the log and retry the tick. For ongoing dispatch, run `bash scripts/install-dispatcher-timer.sh` in the permanent checkout. It installs or replaces the current user's single `com.mergemill.dispatcher` LaunchAgent, which ticks every 300 seconds. If another project uses that timer, the manual tick above is sufficient for this trial.
+Open the PR, check out its branch, and run `bash tests/unit/test-hello.sh` to verify the result. You can stop here for a single trial. `no-auto-close` requests manual merging when the review process reads the label successfully. A later review may still merge after a label read failure. Use GitHub branch protection for mandatory human approval. If the tick prints `dispatch deferred: back-pressure`, free capacity for the resource named in the log before retrying.
+
+#### Everyday use and stopping the timer
+
+After inspecting your first PR, install the timer from the permanent project directory.
+
+```bash
+bash scripts/install-dispatcher-timer.sh
+launchctl print "gui/$(id -u)/com.mergemill.dispatcher"
+```
+
+While the Mac is awake, the timer scans every five minutes. For subsequent tasks, use **Issues → New issue** on GitHub, write the requirements and an acceptance command, then apply the `MergeMill` label. Run `bash scripts/status.sh --all` to see the queue. The installer records the current Bash and PATH and replaces the current user's timer of the same name.
+
+Run `bash scripts/install-dispatcher-timer.sh --uninstall` to stop future automatic dispatch. Use `bash scripts/status.sh --all` to inspect tasks already dispatched.
 
 #### Install skills into an existing project
 
 ```bash
 npx skills add panzi-hub/MergeMill
 ```
+
+After installation, link `scripts/` and `hooks/` to the installed skills and configure the local dispatcher. [Existing project setup](docs/installation.md)
 
 | Skill | Description |
 |-------|-------------|
@@ -262,6 +368,21 @@ npx skills add panzi-hub/MergeMill
 | **MergeMill-dispatcher** | Issue scanner dispatched by a macOS launchd agent every 300 seconds |
 | **MergeMill-common** | Shared workflow enforcement hooks and agent-callable utility scripts |
 | **create-issue** | Structured issue creator: templates, MergeMill label guidance, workspace change attachment |
+
+### Choosing development and review agents
+
+`AGENT_CMD` selects the default CLI. To use OpenCode for development and Claude Code for review, configure the two roles separately. Replace `provider/model` with an ID available to your OpenCode account. [CLI support matrix](docs/agent-clis.md)
+
+```bash
+AGENT_CMD="claude"
+AGENT_DEV_CMD="opencode"
+AGENT_DEV_MODEL="provider/model"
+AGENT_DEV_EXTRA_ARGS=""
+AGENT_REVIEW_CMD="claude"
+AGENT_REVIEW_MODEL="sonnet"
+```
+
+MergeMill sends the task to `opencode run --format json` in the issue worktree and saves its session ID for resumption. For parallel review, `AGENT_REVIEW_AGENTS` selects the CLIs that deliver verdicts. Any explicit `FAIL` sends the issue back to development. When a reviewer returns no verdict, the remaining available reviewers must agree to pass. `REVIEW_BOTS` supplies external bot comments as input to those reviewers. [Review flow](docs/pipeline/review-agent-flow.md)
 
 ### How It Works
 
@@ -303,6 +424,9 @@ Failure classes: transient / agent / code / policy / configuration. They are rec
 | Cross-Agent Hook Support | [docs/cross-agent-hooks.md](docs/cross-agent-hooks.md) |
 | CI Workflow Setup | [docs/github-actions-setup.md](docs/github-actions-setup.md) |
 | Pipeline Specification | [docs/pipeline/](docs/pipeline/) |
+| Diagnosis and recovery | [docs/pipeline/debugging.md](docs/pipeline/debugging.md) |
+| Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Release and verification results | [v0.1.0 release notes](https://github.com/panzi-hub/MergeMill/releases/tag/v0.1.0) |
 
 ---
 
