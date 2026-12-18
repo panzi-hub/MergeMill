@@ -85,16 +85,16 @@ gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
   --body '## Requirements
 
-- [ ] Add an executable `scripts/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
-- [ ] Add a shell test that executes the script and checks its exact output and exit status.
+- [ ] Add an executable `examples/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
+- [ ] Add `tests/unit/test-hello.sh` to execute the script and check its exact output and exit status.
 
 ## Acceptance criteria
 
-A maintainer can run the test locally on macOS and review the implementation and test in an open pull request.'
+On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.'
 bash scripts/dispatcher-tick.sh
 ```
 
-在这个新仓库中，示例为 #1。`Dispatched dev-new for issue #1` 表示后台开发已启动。运行下面两条只读命令查看进度，直到第二条列出 Agent 创建的 PR 链接。打开 PR 查看改动和测试。`no-auto-close` 为这个示例保留人工合并。
+在这个新仓库中，示例为 #1。`Dispatched dev-new for issue #1` 表示后台开发已启动。运行下面两条只读命令查看进度，直到第二条列出 Agent 创建的 PR 链接。打开 PR 查看改动并按 Issue 中的命令运行测试。先检查首个 PR，再决定是否启用后续调度。`no-auto-close` 在审查 wrapper 读到标签时请求人工合并。若标签读取失败，后续审查仍可能继续合并。
 
 ```bash
 bash scripts/status.sh --issue 1
@@ -231,16 +231,16 @@ gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
   --body '## Requirements
 
-- [ ] Add an executable `scripts/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
-- [ ] Add a shell test that executes the script and checks its exact output and exit status.
+- [ ] Add an executable `examples/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
+- [ ] Add `tests/unit/test-hello.sh` to execute the script and check its exact output and exit status.
 
 ## Acceptance criteria
 
-A maintainer can run the test locally on macOS and review the implementation and test in an open pull request.'
+On macOS, `bash tests/unit/test-hello.sh` passes. It compares stdout byte-for-byte with `hello` plus one newline and checks exit status 0.'
 bash scripts/dispatcher-tick.sh
 ```
 
-In this new repository the sample is #1. When you see `Dispatched dev-new for issue #1`, the background agent has started. Run the two read-only commands below to check progress until the second prints the agent's PR URL. Open the PR to inspect the code and test. The `no-auto-close` label leaves merging to you.
+In this new repository the sample is #1. When you see `Dispatched dev-new for issue #1`, the background agent has started. Run the two read-only commands below to check progress until the second prints the agent's PR URL. Open the PR to inspect the code and run the test command from the issue. Inspect this first PR before starting further dispatch or installing the timer. The `no-auto-close` label requests manual merging when the review wrapper reads it successfully. If the label read fails, a later review may still merge the PR.
 
 ```bash
 bash scripts/status.sh --issue 1
