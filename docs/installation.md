@@ -2,6 +2,8 @@
 
 本指南是为 AI 编程 Agent（Claude Code、Cursor、Codex CLI、Kiro 等）编写的，Agent 将在用户机器上代为执行安装。每个命令都可以直接复制粘贴；每个步骤都有可验证的结果。如果你是人类读者，请自行按照以下步骤操作，或将底部的提示粘贴到你的 Agent 中。
 
+模板用户请直接按 [README 快速开始](../README.md#快速开始) 运行首个 Issue。以下安装步骤适用于将 skills 添加到已有项目。
+
 ## 第 1 步 — 安装 skills
 
 使用 `skills` CLI（注意末尾有 `s`——不带 `s` 的 `skill` 是另一个工具，目标目录为 `.codebuddy/skills/`）。
@@ -86,7 +88,7 @@ cp scripts/MergeMill.conf.example scripts/MergeMill.conf
 | `GITLAB_HOST`、`GITLAB_TOKEN`、`GITLAB_PROJECT` | GitLab 通道 | 见 [gitlab-setup.md](gitlab-setup.md) | 当任一接缝为 `gitlab` 时必需。 |
 | `MAX_CONCURRENT` | 否（默认 `5`） | 数字 | 并行 Agent 进程的上限。 |
 | `MAX_RETRIES` | 否（默认 `3`） | 数字 | Dev Agent 的重试预算，超出后 issue 标记为 `stalled`。 |
-| `REVIEW_BOTS` | 否（默认 `q`） | 空格分隔的短名称 | 批准前必须在每个 PR 上运行的外部 bot 审查者（GitHub 通道；内置：`q` / `codex` / `claude`）。空字符串禁用 bot 强制执行。 |
+| `REVIEW_BOTS` | 否（默认空） | 空格分隔的短名称 | 批准前必须在每个 PR 上运行的外部 bot 审查者（GitHub 通道；内置：`q` / `codex` / `claude`）。空字符串禁用 bot 强制执行。 |
 | `E2E_ENABLED` | 否（默认 `false`） | `true` / `false` | 在审查步骤中启用 Chrome DevTools MCP E2E 验证。 |
 | `REAL_GH` | 否（默认空） | 真实 `gh` 二进制文件的绝对路径 | 当 `gh` 不在最小 POSIX PATH 中且 dispatcher 从非交互式 shell（cron、systemd、SSM、nohup）运行时设置。 |
 
@@ -95,7 +97,7 @@ cp scripts/MergeMill.conf.example scripts/MergeMill.conf
 ```bash
 bash -n scripts/MergeMill.conf            # 语法检查
 ( source scripts/MergeMill.conf && \
-  echo "REPO=$REPO PROJECT_DIR=$PROJECT_DIR AGENT_CMD=${AGENT_CMD:-claude} REVIEW_BOTS='${REVIEW_BOTS:-q}'" )
+  echo "REPO=$REPO PROJECT_DIR=$PROJECT_DIR AGENT_CMD=${AGENT_CMD:-claude} REVIEW_BOTS='${REVIEW_BOTS:-}'" )
 ```
 
 ## 第 5 步 — 创建流水线标签
@@ -105,7 +107,7 @@ bash -n scripts/MergeMill.conf            # 语法检查
 ( source scripts/MergeMill.conf && bash scripts/setup-labels.sh "$REPO" )
 ```
 
-创建 `MergeMill`、`pending-dev`、`in-progress`、`pending-review`、`reviewing`、`done`、`stalled`、`no-auto-close` 等标签。幂等操作——可安全地重复运行。在 GitLab 通道上，标签供应通过 provider 接缝自动路由。
+创建 `MergeMill`、`pending-dev`、`in-progress`、`pending-review`、`reviewing`、`approved`、`stalled`、`no-auto-close` 等标签。幂等操作——可安全地重复运行。在 GitLab 通道上，标签供应通过 provider 接缝自动路由。
 
 ## 第 6 步 — 冒烟测试 wrapper（不实际启动 Agent）
 
@@ -135,7 +137,7 @@ bash -n scripts/dispatcher-tick.sh       # 每次 tick 的入口点
 
 3. 将 `code-simplifier@claude-plugins-official` 和 `pr-review-toolkit@claude-plugins-official` 添加到 `.claude/settings.json` 的 `enabledPlugins` 中（如果文件不存在则创建）。
 
-4. 复制 `scripts/MergeMill.conf.example` 为 `scripts/MergeMill.conf`。然后**向我询问**以下值：`PROJECT_ID`、`REPO`、`PROJECT_DIR`、`AGENT_CMD`（默认 `claude`）、`ISSUE_PROVIDER`/`CODE_HOST`（默认 `github`；`gitlab` 需要 GITLAB_* 键——见 docs/gitlab-setup.md）、`REVIEW_BOTS`（默认 `q`）、`GH_AUTH_MODE`（默认 `token`）。原地编辑文件；不要提交机密信息。编辑完成后，运行 `bash -n scripts/MergeMill.conf` 并 source 它确认值正确回显。
+4. 复制 `scripts/MergeMill.conf.example` 为 `scripts/MergeMill.conf`。然后**向我询问**以下值：`PROJECT_ID`、`REPO`、`PROJECT_DIR`、`AGENT_CMD`（默认 `claude`）、`ISSUE_PROVIDER`/`CODE_HOST`（默认 `github`；`gitlab` 需要 GITLAB_* 键——见 docs/gitlab-setup.md）、`REVIEW_BOTS`（默认空）、`GH_AUTH_MODE`（默认 `token`）。原地编辑文件；不要提交机密信息。编辑完成后，运行 `bash -n scripts/MergeMill.conf` 并 source 它确认值正确回显。
 
 5. Source 配置并运行 `bash scripts/setup-labels.sh "$REPO"` 创建流水线标签。（不先 source，`$REPO` 将为空，`setup-labels.sh` 会针对错误的仓库或失败。）
    ```bash
@@ -144,9 +146,9 @@ bash -n scripts/dispatcher-tick.sh       # 每次 tick 的入口点
 
 6. 冒烟测试语法：`bash -n scripts/MergeMill-dev.sh scripts/MergeMill-review.sh scripts/dispatcher-tick.sh`。报告任何错误。
 
-7. 本版本只支持 macOS。安装唯一的 dispatcher 时钟，不要提供 cron、OpenClaw 或其他调度器：
+7. 按 README 创建受信任的示例 Issue，手动运行一次 `bash scripts/dispatcher-tick.sh`，检查 Agent 创建的 PR。若要让当前 macOS 用户长期调度这个项目，再运行：
    ```bash
    bash scripts/install-dispatcher-timer.sh
    ```
-   该命令只在 macOS 上安装 launchd agent（每 300 秒运行一次 `dispatcher-tick.sh`）。非 macOS 会失败退出。不要改用 crontab。
+   该命令安装或替换当前用户的 `com.mergemill.dispatcher`（每 300 秒运行一次 `dispatcher-tick.sh`）。已有其他项目使用该定时器时，首轮验证使用手动 tick。
 ````
