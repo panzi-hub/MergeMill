@@ -1,12 +1,19 @@
 name: CI
 
-# Two-tier CI (issue #238, INV-77):
+# Two-tier CI (issue #238, INV-77), plus a credential-free native macOS
+# regression job:
 #
 #   Tier 1 — HERMETIC (jobs prefixed `hermetic-`): unit tests, ShellCheck,
 #     adapter conformance, and the stub-mode self-tests. Runs on every PR/push
 #     on `ubuntu-latest` with ZERO credentials, so a fork PR or external
 #     contributor gets a fully green, fully meaningful CI. These are the
 #     merge-required checks.
+#
+#   Native macOS regression (`macos-regression`): credential-free `macos-latest`
+#     job on every PR/push to main. Exercises real project config loading, an
+#     empty pending-review dispatcher queue (#28), and one simulated dispatch
+#     with an observable result. No agent CLIs, network credentials, or
+#     deployment-host assumptions — the hosted runner is not a supported target.
 #
 #   Tier 2 — LIVE (`live-smoke`): the #222 agent-CLI smoke matrix that needs
 #     authenticated CLIs (claude/codex/kiro/agy via IAM/quota). It runs ONLY on
@@ -299,6 +306,104 @@ jobs:
         uses: raven-actions/actionlint@205b530c5d9fa8f44ae9ed59f341a0db994aa6f8 # v2.1.2
         with:
           files: ".github/workflows/*.yml"
+
+  # Native macOS PR regression: always-on, credential-free, no label gate.
+  # The hosted runner has the native macOS userspace (BSD date/stat, /bin/bash
+  # 3.2) but the pipeline scripts require Bash 4.3+, so preflight selects/
+  # installs Homebrew bash and exposes it as `bash` for the child scripts.
+  macos-regression:
+    name: macOS / Native PR regression
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Preflight macOS dependencies and Bash
+        run: |
+          echo "Runner: $(uname -srm)"
+          if command -v sw_vers >/dev/null 2>&1; then sw_vers; fi
+          echo "Native macOS Bash: $(/bin/bash --version | head -n 1)"
+
+          missing=""
+          for dep in git jq sed awk grep mktemp date; do
+            if ! command -v "$dep" >/dev/null 2>&1; then
+              missing="$missing $dep"
+            fi
+          done
+          if [[ -n "$missing" ]]; then
+            echo "::error::missing required macOS dependency:$missing"
+            exit 1
+          fi
+          echo "jq: $(jq --version)"
+          echo "git: $(git --version)"
+
+          bash_is_modern() {
+            "$1" -c "[[ \"\${BASH_VERSINFO[0]}\" -gt 4 || ( \"\${BASH_VERSINFO[0]}\" -eq 4 && \"\${BASH_VERSINFO[1]}\" -ge 3 ) ]]"
+          }
+          BASH_BIN=""
+          BREW_BIN="$(command -v brew 2>/dev/null || true)"
+          BREW_PREFIX=""
+          if [[ -n "$BREW_BIN" ]]; then
+            BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
+          fi
+          for cand in \
+            "$(command -v bash 2>/dev/null || true)" \
+            /opt/homebrew/bin/bash \
+            /usr/local/bin/bash \
+            "${BREW_PREFIX:+${BREW_PREFIX}/bin/bash}"; do
+            if [[ -n "$cand" && -x "$cand" ]] && bash_is_modern "$cand"; then
+              BASH_BIN="$cand"
+              break
+            fi
+          done
+          if [[ -z "$BASH_BIN" && -n "$BREW_BIN" ]]; then
+            echo "No Bash >= 4.3 found; installing Homebrew bash"
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash
+            for cand in /opt/homebrew/bin/bash /usr/local/bin/bash "${BREW_PREFIX:+${BREW_PREFIX}/bin/bash}"; do
+              if [[ -n "$cand" && -x "$cand" ]] && bash_is_modern "$cand"; then
+                BASH_BIN="$cand"
+                break
+              fi
+            done
+          fi
+          if [[ -z "$BASH_BIN" ]]; then
+            echo "::error::no Bash >= 4.3 available; MergeMill pipeline scripts require Bash 4.3+ (install Homebrew bash)"
+            exit 1
+          fi
+          echo "Pipeline Bash: $BASH_BIN ($("$BASH_BIN" --version | head -n 1))"
+
+          BASH_SHIM="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/mergemill-native-bash"
+          mkdir -p "$BASH_SHIM"
+          ln -sfn "$BASH_BIN" "$BASH_SHIM/bash"
+          {
+            echo "PATH=$BASH_SHIM:$PATH"
+            echo "MERGEMILL_BASH=$BASH_BIN"
+          } >> "$GITHUB_ENV"
+
+      # The hooks layer must stay compatible with the stock /bin/bash 3.2 that
+      # ships on macOS; the pipeline tests below run under the selected modern
+      # Bash because the dispatcher/wrappers use Bash 4.3+ features.
+      - name: Native macOS Bash 3.2 hook portability
+        run: |
+          NATIVE_SHIM="$(mktemp -d)"
+          trap 'rm -rf "$NATIVE_SHIM"' EXIT
+          ln -s /bin/bash "$NATIVE_SHIM/bash"
+          PATH="$NATIVE_SHIM:$PATH" /bin/bash tests/unit/test-state-manager-macos-portability.sh
+
+      - name: Project config loading (real wrapper startup + conf resolution)
+        run: |
+          bash tests/unit/test-bash-source-empty.sh
+          bash tests/unit/test-entry-point-startup-e2e.sh
+
+      - name: Empty pending-review queue (#28 regression)
+        run: bash tests/unit/test-dispatcher-step3-empty-seq.sh
+
+      - name: Real dispatcher tick — empty queues and one simulated dispatch
+        run: bash tests/unit/test-dispatcher-tick-empty-and-dispatch.sh
+
+      - name: Simulated dispatch with observable result
+        run: bash tests/unit/test-dispatch-local-empty-session.sh
 
   live-smoke:
     name: Live agent-smoke (self-hosted, label-gated)
