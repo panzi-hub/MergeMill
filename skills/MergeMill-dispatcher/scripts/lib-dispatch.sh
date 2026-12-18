@@ -2185,14 +2185,17 @@ CBREPORT
 #      is attributable post-hoc to the two ticks that raced, without journald.
 
 # Echoes seconds since the most recent dispatch-token comment on the issue.
-# Empty if no token comment exists, or if the timestamp is unparseable.
+# Empty if no token exists. Return 2 on a failed read or unparseable timestamp.
 latest_dispatch_token_age_seconds() {
   local issue_num="$1"
   local latest_iso
   latest_iso=$(itp_list_comments "$issue_num" \
-    | jq -r '[.[].body | capture("<!-- dispatcher-token: [a-zA-Z0-9_-]+ at (?<ts>[0-9TZ:-]+) mode=[a-z-]+( run=[^ ]+)? -->"; "g") | .ts] | last // empty')
+    | jq -er 'select(type == "array") | [.[].body | capture("<!-- dispatcher-token: [a-zA-Z0-9_-]+ at (?<ts>[0-9TZ:-]+) mode=[a-z-]+( run=[^ ]+)? -->"; "g") | .ts] | last // ""') || return 2
   [ -n "$latest_iso" ] || { echo ""; return; }
-  _iso_age_seconds "$latest_iso"
+  local age
+  age=$(_iso_age_seconds "$latest_iso") || return 2
+  [[ "$age" =~ ^-?[0-9]+$ ]] || return 2
+  printf '%s\n' "$age"
 }
 
 # Echoes seconds between now and an ISO-8601 UTC timestamp. Empty on parse
@@ -2215,21 +2218,26 @@ _iso_age_seconds() {
 # comparison — the same one-liner was duplicated three times before this
 # extraction (INV-108, #361 review).
 _mtime_epoch() {
-  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo ""
+  # Capture each attempt separately. A failed stat can emit partial stdout.
+  local epoch
+  epoch=$(stat -c %Y "$1" 2>/dev/null) || epoch=$(stat -f %m "$1" 2>/dev/null) || return 0
+  [[ "$epoch" =~ ^-?[0-9]+$ ]] || return 0
+  printf '%s\n' "$epoch"
 }
 
 # Returns 0 if the issue's latest dispatch token is younger than
-# DISPATCH_GRACE_PERIOD_SECONDS. Returns 1 otherwise (also when no token
-# exists — backward-compat fallthrough). Strict `<`: at-or-past the
+# DISPATCH_GRACE_PERIOD_SECONDS. Returns 1 outside grace (including no token)
+# and 2 when grace could not be checked. Strict `<`: at-or-past the
 # threshold is OUT of grace.
 #
 # DISPATCH_GRACE_PERIOD_SECONDS=0 disables the grace window entirely.
 is_within_grace_period() {
   local issue_num="$1"
   local grace="${DISPATCH_GRACE_PERIOD_SECONDS:-600}"
+  [[ "$grace" =~ ^[0-9]+$ ]] || return 2
   [ "$grace" -gt 0 ] || return 1
   local age
-  age=$(latest_dispatch_token_age_seconds "$issue_num")
+  age=$(latest_dispatch_token_age_seconds "$issue_num") || return 2
   [ -n "$age" ] || return 1
   [ "$age" -lt "$grace" ]
 }
@@ -2385,20 +2393,24 @@ _dispatch_marker_ttl() {
 # and may not have written its PID file yet (the cold-start window) — a
 # stall decision in that window would add `stalled` to a healthy
 # just-started winner whose attempt marker / labels the decision keyed on.
-# Fail toward NOT-recent (rc 1) on any infra failure: this probe only ever
-# DEFERS a stall; failing closed here would wedge stalling entirely.
+# Ordinary stall callers defer only on rc 0. Read-only recovery also
+# distinguishes a failed probe (rc 2) from a stale or absent marker (rc 1).
 _dispatch_marker_recent() {
   local issue_num="$1" base_dir mode m mtime age ttl
-  base_dir=$(pid_dir_for_project 2>/dev/null) || return 1
-  [ -n "$base_dir" ] || return 1
+  base_dir=$(pid_dir_for_project "$_PID_PROBE_DIR_MODE" 2>/dev/null) || return 2
+  [ -n "$base_dir" ] || return 2
   ttl=$(_dispatch_marker_ttl)
   local now
   now=$(date -u +%s)
   for mode in dev-new dev-resume review; do
     m="${base_dir}/dispatch-marker-${issue_num}-${mode}"
+    if [[ "$_PID_PROBE_DIR_MODE" == --read-only && -L "$m" ]]; then return 2; fi
     [ -e "$m" ] || continue
     mtime=$(_mtime_epoch "$m")
-    [ -n "$mtime" ] || continue
+    if [[ -z "$mtime" ]]; then
+      [[ "$_PID_PROBE_DIR_MODE" == --read-only ]] && return 2
+      continue
+    fi
     age=$(( now - mtime ))
     [ "$age" -lt "$ttl" ] && return 0
   done
@@ -2649,13 +2661,19 @@ release_dispatch_marker() {
 
 # Resolve the PID file path for this issue+kind. Centralized so pid_alive
 # and get_pid stay in lockstep with the wrapper-side path scheme.
-# Echoes the path (or empty string if pid_dir_for_project fails — the
-# callers already treat "no PID file" as "DEAD" so a soft failure here is
-# safe and matches the prior /tmp behavior on filesystem errors).
+# Operator reports set --read-only so a probe cannot create the PID directory
+# or repair permissions. Dispatcher callers retain normal directory setup.
+_PID_PROBE_DIR_MODE=""
 _pid_file_for() {
-  local kind="$1" issue_num="$2" dir
-  dir=$(pid_dir_for_project 2>/dev/null) || return 0
-  echo "${dir}/${kind}-${issue_num}.pid"
+  local kind="$1" issue_num="$2" dir base file
+  dir=$(pid_dir_for_project "$_PID_PROBE_DIR_MODE" 2>/dev/null) || return 1
+  base="${dir}/${kind}-${issue_num}"
+  if [[ "$_PID_PROBE_DIR_MODE" == --read-only ]]; then
+    for file in "$base.pid" "$base.heartbeat"; do
+      [[ ! -L "$file" && ( ! -e "$file" || ( -f "$file" && -r "$file" ) ) ]] || return 1
+    done
+  fi
+  echo "$base.pid"
 }
 
 # Returns 0 if the wrapper PID for this issue+kind is alive, 1 otherwise.
@@ -2872,6 +2890,7 @@ pid_alive() {
         # `_remote_pid_alive_query`, because that function's stdout
         # is captured via `$(...)` (a subshell) — counter mutations
         # there would die with the subshell. (TC-RPA-008/009)
+        PID_ALIVE_LAST_VERDICT="UNKNOWN"
         _REMOTE_LIVENESS_DEGRADED_COUNT=$((_REMOTE_LIVENESS_DEGRADED_COUNT + 1))
         # Emit WARN on the 1st indeterminate tick AND every 10th
         # thereafter (counts 1, 10, 20, 30, ...). Frequent enough to
@@ -2888,7 +2907,10 @@ pid_alive() {
     esac
   fi
 
-  pid_file=$(_pid_file_for "$kind" "$issue_num")
+  pid_file=$(_pid_file_for "$kind" "$issue_num") || {
+    PID_ALIVE_LAST_VERDICT="UNKNOWN"
+    return 1
+  }
   [ -n "$pid_file" ] || return 1
   hb_file="${pid_file%.pid}.heartbeat"
   pid=$(cat "$pid_file" 2>/dev/null || echo "")
@@ -2907,32 +2929,46 @@ pid_alive() {
   now=$(date -u +%s)
   threshold=$(( hb_interval * 3 ))
 
-  # Tier 2: PID-file mtime (back-compat with pre-INV-29 wrappers that
-  # only touch the PID file). Symlink-defended (CWE-59).
-  if [ -f "$pid_file" ] && [ ! -L "$pid_file" ]; then
-    mtime=$(_mtime_epoch "$pid_file")
-    if [ -n "$mtime" ] && [ $(( now - mtime )) -lt "$threshold" ]; then
+  # Both the legacy PID-file heartbeat and the independent INV-29 sibling
+  # count. An unreadable timestamp cannot establish that the lease is dead.
+  local file
+  for file in "$pid_file" "$hb_file"; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    mtime=$(_mtime_epoch "$file")
+    if [[ -z "$mtime" ]]; then
+      PID_ALIVE_LAST_VERDICT="UNKNOWN"
+    elif (( now - mtime < threshold )); then
+      PID_ALIVE_LAST_VERDICT=""
       return 0
     fi
-  fi
-
-  # Tier 3: heartbeat sibling mtime (INV-29). Owned exclusively by the
-  # wrapper — survives spurious PID-file deletion. Same symlink defence.
-  if [ -f "$hb_file" ] && [ ! -L "$hb_file" ]; then
-    mtime=$(_mtime_epoch "$hb_file")
-    if [ -n "$mtime" ] && [ $(( now - mtime )) -lt "$threshold" ]; then
-      return 0
-    fi
-  fi
+  done
 
   return 1
+}
+
+# Operator-facing interpretation of pid_alive, preserving its boolean API
+# for dispatcher callers and retaining the side channel for uncertain probes.
+wrapper_lease_status() {
+  # With remote probes disabled, the controller's local filesystem cannot
+  # establish whether the remote wrapper has exited.
+  if [[ "${EXECUTION_BACKEND:-local}" == remote-aws-ssm && "${REMOTE_LIVENESS_CHECK_DISABLE:-false}" == true ]]; then
+    echo unknown; return
+  fi
+  local rc=0
+  pid_alive "$@" >/dev/null 2>&1 || rc=$?
+  case "$PID_ALIVE_LAST_VERDICT:$rc" in
+    DEFERRED:1) echo deferred ;;
+    :0) echo alive ;;
+    :1) echo dead ;;
+    *) echo unknown ;;
+  esac
 }
 
 # Echoes the current PID for the issue+kind, or empty if none.
 get_pid() {
   local kind="$1" issue_num="$2"
   local pid_file
-  pid_file=$(_pid_file_for "$kind" "$issue_num")
+  pid_file=$(_pid_file_for "$kind" "$issue_num") || return 0
   [ -n "$pid_file" ] && cat "$pid_file" 2>/dev/null || echo ""
 }
 

@@ -69,7 +69,7 @@ load_MergeMill_conf() {
   return 0
 }
 
-# pid_dir_for_project — echo the per-user directory holding wrapper PID
+# pid_dir_for_project [--read-only] — echo the per-user directory holding wrapper PID
 # files for this project. Replaces the predictable `/tmp/agent-...` paths
 # (CWE-377, #72) with a path under $XDG_RUNTIME_DIR (canonical Linux per-user
 # runtime, mode 0700 by spec) or the $HOME/.local/state fallback. Both are
@@ -81,8 +81,8 @@ load_MergeMill_conf() {
 #   2. ${XDG_RUNTIME_DIR}/MergeMill-${PROJECT_ID}   (preferred)
 #   3. ${HOME}/.local/state/MergeMill-${PROJECT_ID} (fallback)
 #
-# Idempotent: creates the dir + chmod 700 on first call, leaves it alone
-# on subsequent calls. Refuses to operate if the path is a pre-existing
+# Writers create the dir and enforce mode 700. Readers only resolve its
+# path, including when no wrapper has created it yet. Refuses a pre-existing
 # symlink (CWE-59 defense in depth — the parent dir mode is 0700 so this
 # should never trigger, but cheap to keep).
 #
@@ -105,6 +105,23 @@ pid_dir_for_project() {
   if [[ -L "$dir" ]]; then
     echo "pid_dir_for_project: refusing to use symlinked path: $dir" >&2
     return 1
+  fi
+
+  if [[ "${1:-}" == --read-only ]]; then
+    # Distinguish an absent lease from an inaccessible parent. In the latter
+    # case a caller cannot conclude that the wrapper has exited.
+    local parent="$dir"
+    while [[ ! -e "$parent" && ! -L "$parent" ]]; do
+      parent="$(dirname "$parent")"
+    done
+    [[ -d "$parent" && -x "$parent" ]] || return 1
+    if [[ -d "$dir" ]]; then
+      local mode
+      mode="$(stat -c '%a' "$dir" 2>/dev/null)" || mode="$(stat -f '%Lp' "$dir" 2>/dev/null)" || return 1
+      [[ -O "$dir" && "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 022) == 0 )) || return 1
+    fi
+    printf '%s\n' "$dir"
+    return 0
   fi
 
   if ! mkdir -p "$dir" 2>/dev/null; then

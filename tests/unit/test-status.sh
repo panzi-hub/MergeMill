@@ -51,6 +51,7 @@ cat > "$BIN/gh" <<'GH'
 #!/bin/bash
 echo "gh $*" >> "${GH_CALLS:-/dev/null}"
 fixture="${GH_FIXTURE:-}"
+if [[ "$1 $2" == 'api --paginate' ]]; then echo '[[]]'; exit 0; fi
 # Parse out a -q expression if present (legacy pre-W1c1 pr-list path).
 q=""; want=""
 args=("$@")
@@ -144,11 +145,11 @@ rm -f "$PID_DIR/issue-41.pid"
 echo "== TC-042 in-progress + dead PID =="
 export GH_FIXTURE="$TMP/fx-dead.json"
 write_fixture "$GH_FIXTURE" "MergeMill in-progress" "OPEN" "[]"
-echo "$DEAD_PID" > "$PID_DIR/issue-42.pid"
+echo "$DEAD_PID" > "$PID_DIR/issue-42.pid" || exit 1
 # Make the pid file old so the mtime/heartbeat tiers also miss → pid_alive false.
-touch -d "-1 hour" "$PID_DIR/issue-42.pid" 2>/dev/null || true
+touch -t 200101010000 "$PID_DIR/issue-42.pid" || exit 1
 out="$(run_status 42)"
-assert_contains "TC-042a lease dead" "alive=no" "$out"
+assert_contains "TC-042a dev lease dead" "pid=$DEAD_PID    alive=no" "$out"
 assert_contains "TC-042b next action = dev crash declaration" "crash" "$out"
 assert_contains "TC-042c next action → pending-dev" "pending-dev" "$out"
 rm -f "$PID_DIR/issue-42.pid"
@@ -208,10 +209,12 @@ write_fixture "$GH_FIXTURE" "MergeMill pending-review" "OPEN" "[]"
 # OLDER run, ISO-backed via meta.json (started_at ~2024).
 _old="$RUN_BASE/runs/test-proj-52-dev-20240101T000000Z"; mkdir -p "$_old"
 jq -cn '{started_at:"2024-01-01T00:00:00Z", rc:0, ended_at:"2024-01-01T00:05:00Z"}' > "$_old/meta.json"
-touch -d "2024-01-01T00:00:00Z" "$_old" 2>/dev/null || true
-# NEWER run, NO meta.json → mtime fallback only; set mtime to NOW so it is newest.
+# Give the old run a later filesystem mtime than the new run. Only parsing
+# its started_at correctly will rank it behind the mtime-only run.
+touch -t 202701010000 "$_old" || exit 1
+# NEWER run, NO meta.json → mtime fallback only.
 _new="$RUN_BASE/runs/test-proj-52-review-20260619T090000Z"; mkdir -p "$_new"
-# (no meta.json on purpose) — mtime defaults to creation = now, strictly > 2024.
+touch -t 202606190900 "$_new" || exit 1
 out="$(run_status 52)"
 # The newest (mtime-only) run must appear on the FIRST run-id line; pull the run-ids
 # block and check the first listed run-id is the mtime-only one.
@@ -231,9 +234,13 @@ write_fixture "$GH_FIXTURE" "MergeMill pending-review" "OPEN" "[]"
 _oldrev="$RUN_BASE/runs/test-proj-53-review-20260601T000000Z"; mkdir -p "$_oldrev"
 jq -cn '{started_at:"2026-06-01T00:00:00Z", rc:0, ended_at:"2026-06-01T00:05:00Z"}' > "$_oldrev/meta.json"
 echo '{"agent":"agy","reason":"agent-unavailable:quota","ts":"2026-06-01T00:04:00Z"}' > "$_oldrev/drops.jsonl"
+# An operator copied the older run later. Its directory mtime stays newer
+# even after the test writes drops to the current run.
+touch -t 203701010000 "$_oldrev" || exit 1
 # NEWER review WITHOUT drops (clean run — every agent passed).
 _newrev="$RUN_BASE/runs/test-proj-53-review-20260618T000000Z"; mkdir -p "$_newrev"
 jq -cn '{started_at:"2026-06-18T00:00:00Z", rc:0, ended_at:"2026-06-18T00:05:00Z"}' > "$_newrev/meta.json"
+touch -t 202606180000 "$_newrev" || exit 1
 out="$(run_status 53)"
 assert_not_contains "TC-053a newest review has no drops → older stale drops NOT shown" \
   "agy: agent-unavailable:quota" "$out"
@@ -241,6 +248,7 @@ assert_contains "TC-053b drops section reports none recorded for the clean newes
   "none recorded" "$out"
 # Conversely, when the newest review DOES have drops, they ARE shown.
 echo '{"agent":"codex","reason":"agent-unavailable:auth","ts":"2026-06-18T00:04:00Z"}' > "$_newrev/drops.jsonl"
+touch -t 202606180000 "$_newrev" || exit 1
 out="$(run_status 53)"
 assert_contains "TC-053c newest review's own drops are shown" "codex: agent-unavailable:auth" "$out"
 assert_not_contains "TC-053d older review's drops still not shown" "agy: agent-unavailable:quota" "$out"

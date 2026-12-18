@@ -129,6 +129,7 @@ command -v jq >/dev/null 2>&1 || {
 source "${LIB_DIR}/lib-run-artifacts.sh" 2>/dev/null || true
 # shellcheck source=lib-dispatch.sh
 source "${LIB_DIR}/lib-dispatch.sh"
+_PID_PROBE_DIR_MODE=--read-only
 
 MAX_RETRIES="${MAX_RETRIES:-3}"
 # A run dir with no end marker older than this many seconds is treated as an
@@ -154,6 +155,14 @@ DIAGNOSTICS=()
 
 has_label() { [[ " $LABELS " == *" $1 "* ]]; }
 
+_lease_alive() {
+  case "$(wrapper_lease_status "$@")" in
+    alive) echo yes ;;
+    dead|deferred) echo no ;;
+    *) echo unknown ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # Derive "what the next dispatcher tick will do" — SAME predicates as the tick.
 # ---------------------------------------------------------------------------
@@ -172,8 +181,25 @@ _next_action() {
     fi
     return
   fi
+  # A just-dispatched wrapper may not have written its lease. Probe the
+  # local marker first so a hit doesn't need another provider read.
+  if { has_label in-progress && [[ "$DEV_ALIVE" == no ]]; } ||
+     { has_label reviewing && [[ "$REVIEW_ALIVE" == no ]]; }; then
+    if _dispatch_marker_recent "$ISSUE_NUMBER"; then
+      echo "Step 5: recent dispatch marker — allow the wrapper to start."; return
+    elif (( $? != 1 )); then
+      echo "Step 5: dispatch marker unreadable — startup state unknown."; return
+    fi
+    if is_within_grace_period "$ISSUE_NUMBER" 2>/dev/null; then
+      echo "Step 5: within dispatch grace period — allow the wrapper to start."; return
+    elif (( $? != 1 )); then
+      echo "Step 5: dispatch history unreadable — startup state unknown."; return
+    fi
+  fi
   if has_label reviewing; then
-    if [[ "$REVIEW_ALIVE" == "yes" ]]; then
+    if [[ "$REVIEW_ALIVE" == unknown ]]; then
+      echo "review wrapper liveness unknown — inspect the lease before predicting a transition."
+    elif [[ "$REVIEW_ALIVE" == "yes" ]]; then
       echo "Step 5a: leave alone — review wrapper lease is ALIVE (review has its own polling/timeout)."
     elif review_near_success "$ISSUE_NUMBER" >/dev/null 2>&1; then
       echo "Step 5b: DEFER crash declaration — pid_alive miss but review_near_success signal positive ([INV-24]); re-checks next tick."
@@ -183,7 +209,9 @@ _next_action() {
     return
   fi
   if has_label in-progress; then
-    if [[ "$DEV_ALIVE" == "yes" ]]; then
+    if [[ "$DEV_ALIVE" == unknown ]]; then
+      echo "dev wrapper liveness unknown — inspect the lease before predicting a transition."
+    elif [[ "$DEV_ALIVE" == "yes" ]]; then
       if [[ -n "$PR_NUMBER" ]]; then
         echo "Step 5a: dev lease ALIVE with PR #${PR_NUMBER} present — if CI is green AND PR idle >300s, SIGTERM the dev wrapper and swap \`in-progress\`→\`pending-review\`; else leave alone."
       else
@@ -227,9 +255,11 @@ _run_sort_epoch() {
   local d="$1" iso="" key=""
   if [[ -f "$d/meta.json" ]] && command -v jq >/dev/null 2>&1; then
     iso="$(jq -r '.started_at // empty' "$d/meta.json" 2>/dev/null || echo "")"
-    [[ -n "$iso" ]] && key="$(date -u -d "$iso" +%s 2>/dev/null || echo "")"
+    if [[ -n "$iso" ]]; then
+      key="$(_run_iso_epoch "$iso")" || key=""
+    fi
   fi
-  [[ -n "${key:-}" ]] || key="$(stat -c %Y "$d" 2>/dev/null || stat -f %m "$d" 2>/dev/null || echo 0)"
+  [[ -n "$key" ]] || key="$(_mtime_epoch "$d")"
   [[ "$key" =~ ^[0-9]+$ ]] || key=0
   printf '%s\n' "$key"
 }
@@ -394,8 +424,10 @@ _collect_issue() {
   # Lease / PID liveness via the REAL pid_alive + get_pid (both sides).
   DEV_PID="$(get_pid issue "$issue_num" 2>/dev/null || echo "")"
   REVIEW_PID="$(get_pid review "$issue_num" 2>/dev/null || echo "")"
-  if pid_alive issue "$issue_num" >/dev/null 2>&1; then DEV_ALIVE="yes"; else DEV_ALIVE="no"; fi
-  if pid_alive review "$issue_num" >/dev/null 2>&1; then REVIEW_ALIVE="yes"; else REVIEW_ALIVE="no"; fi
+  DEV_ALIVE="$(_lease_alive issue "$issue_num")"
+  REVIEW_ALIVE="$(_lease_alive review "$issue_num")"
+  [[ "$DEV_ALIVE" != unknown ]] || DIAGNOSTICS+=("could not verify dev lease")
+  [[ "$REVIEW_ALIVE" != unknown ]] || DIAGNOSTICS+=("could not verify review lease")
 
   # Retry count via the REAL count_retries (the Step-4 stall gate input).
   RETRIES="$(count_retries "$issue_num" 2>/dev/null || echo "?")"
@@ -475,8 +507,8 @@ _collect_issue() {
     _pf="$(declare -F _pid_file_for >/dev/null 2>&1 && _pid_file_for "$_kind" "$issue_num" 2>/dev/null || echo "")"
     [[ -n "$_pf" && -e "$_pf" ]] || continue
     case "$_kind" in
-      issue)  [[ "$DEV_ALIVE" == "yes" ]] || STALE_PID=true ;;
-      review) [[ "$REVIEW_ALIVE" == "yes" ]] || STALE_PID=true ;;
+      issue)  [[ "$DEV_ALIVE" != "no" ]] || STALE_PID=true ;;
+      review) [[ "$REVIEW_ALIVE" != "no" ]] || STALE_PID=true ;;
     esac
     _hb="${_pf%.pid}.heartbeat"
     if [[ -f "$_hb" && ! -L "$_hb" ]] && [[ "$_now2" =~ ^[0-9]+$ ]]; then
@@ -532,11 +564,11 @@ _build_issue_json() {
 
   stale_json="$(jq -cn \
     --arg dp "$DEV_PID" --arg rp "$REVIEW_PID" \
-    --argjson da "$([[ "$DEV_ALIVE" == "yes" ]] && echo true || echo false)" \
-    --argjson ra "$([[ "$REVIEW_ALIVE" == "yes" ]] && echo true || echo false)" \
+    --arg da "$DEV_ALIVE" --arg ra "$REVIEW_ALIVE" \
     --argjson sp "$STALE_PID" --argjson sr "$STALE_RUN" --argjson hs "$HEARTBEAT_STALE" \
-    '{dev_pid:(if $dp=="" then null else ($dp|tonumber?) end), dev_pid_alive:$da,
-      review_pid:(if $rp=="" then null else ($rp|tonumber?) end), review_pid_alive:$ra,
+    'def alive: {"yes": true, "no": false}[.];
+     {dev_pid:(if $dp=="" then null else ($dp|tonumber?) end), dev_pid_alive:($da|alive),
+      review_pid:(if $rp=="" then null else ($rp|tonumber?) end), review_pid_alive:($ra|alive),
       stale_pid:$sp, stale_run:$sr, heartbeat_stale:$hs}' 2>/dev/null || echo 'null')"
 
   diag_json="$(printf '%s\n' "${DIAGNOSTICS[@]:-}" | jq -R -s -c 'split("\n") | map(select(length>0))' 2>/dev/null || echo '[]')"
