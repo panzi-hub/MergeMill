@@ -83,7 +83,14 @@ bash -n scripts/MergeMill.conf
 bash scripts/setup-labels.sh
 gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
-  --body 'Add executable scripts/hello.sh that prints hello followed by a newline and exits 0. Add a shell test that checks the exact output and exit status.'
+  --body '## Requirements
+
+- [ ] Add an executable `scripts/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
+- [ ] Add a shell test that executes the script and checks its exact output and exit status.
+
+## Acceptance criteria
+
+A maintainer can run the test locally on macOS and review the implementation and test in an open pull request.'
 bash scripts/dispatcher-tick.sh
 ```
 
@@ -222,7 +229,14 @@ bash -n scripts/MergeMill.conf
 bash scripts/setup-labels.sh
 gh issue create --label MergeMill --label no-auto-close \
   --title 'Add a tested hello script' \
-  --body 'Add executable scripts/hello.sh that prints hello followed by a newline and exits 0. Add a shell test that checks the exact output and exit status.'
+  --body '## Requirements
+
+- [ ] Add an executable `scripts/hello.sh` that prints exactly `hello` followed by one newline and exits successfully.
+- [ ] Add a shell test that executes the script and checks its exact output and exit status.
+
+## Acceptance criteria
+
+A maintainer can run the test locally on macOS and review the implementation and test in an open pull request.'
 bash scripts/dispatcher-tick.sh
 ```
 
