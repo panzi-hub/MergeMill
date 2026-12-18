@@ -39,7 +39,64 @@ MergeMill 是一个只支持 macOS 的自动化开发流水线，将 Issue 转�
 
 ### 快速开始
 
-**安装 skills：**
+#### 在 Mac 上从模板跑出第一个 PR
+
+使用一个你能管理的私有 GitHub 仓库和你信任的 Issue。下面以 Claude Code 为例。需要一台保持唤醒的 Mac、Homebrew、可提交和推送的 Git 身份，以及一个已登录、有可用模型额度的本地开发 Agent。其他 CLI 的参数见 [Agent CLI 支持矩阵](docs/agent-clis.md)。
+
+```bash
+brew install bash coreutils util-linux git gh jq shellcheck
+export PATH="$(brew --prefix bash)/bin:$(brew --prefix coreutils)/libexec/gnubin:$(brew --prefix util-linux)/bin:$PATH"
+bash --version | head -1
+command -v flock setsid timeout
+git var GIT_AUTHOR_IDENT
+gh api user --jq .login
+claude -p 'Reply READY'
+```
+
+使用 Homebrew Bash 5（至少 4.3），并让本终端启动的子进程也能在 PATH 中找到它。util-linux 提供支持 `-w` 的 `flock` 和 `setsid`。首次在此 Mac 使用 Git 时先设置 `git config --global user.name` 和 `user.email` 的值。GitHub 尚未登录时运行 `gh auth login --hostname github.com --git-protocol https`，再用 `gh auth setup-git` 配置 HTTPS 推送。安装并登录 Claude Code 后，确认上面的探针返回 READY。[Homebrew](https://brew.sh/) · [Claude Code 安装](https://code.claude.com/docs/en/setup)
+
+**1. 从空目录创建私有仓库。** 将 `my-project` 换成自己账户中尚未使用的名称。模板已包含 skills、hooks 和 scripts。
+
+```bash
+gh repo create my-project --private --template panzi-hub/MergeMill --clone
+cd my-project
+gh repo view --json nameWithOwner --jq .nameWithOwner
+pwd -P
+cp scripts/MergeMill.conf.example scripts/MergeMill.conf
+```
+
+Claude Code 用户可用 `claude plugin list` 检查模板用于本地代码简化与推送前审查的两个插件。若缺少某项，在克隆目录中安装对应插件：
+
+```bash
+claude plugin install code-simplifier@claude-plugins-official
+claude plugin install pr-review-toolkit@claude-plugins-official
+```
+
+**2. 编辑 `scripts/MergeMill.conf`。** 将 `REPO` 设为上方输出的 `owner/my-project`，`REPO_OWNER` 和 `REPO_NAME` 分别填斜杠前后的部分。`PROJECT_ID` 填本机唯一的名称，`PROJECT_DIR` 填 `pwd -P` 的绝对路径。保留 `GH_AUTH_MODE="token"` 以复用现有的 gh 登录，`REVIEW_BOTS=""` 和 `E2E_ENABLED="false"` 可在没有外部审查 bot 和预览部署的情况下运行。
+
+对这个可信示例，Claude 可以使用 `AGENT_CMD="claude"`、`AGENT_PERMISSION_MODE="acceptEdits"` 和 `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"`。这会允许无人值守 Agent 在本机执行 shell 命令。配置是本机文件，Git 会忽略它。
+
+**3. 创建示例 Issue 并调度一次。**
+
+```bash
+bash -n scripts/MergeMill.conf
+bash scripts/setup-labels.sh
+gh issue create --label MergeMill --label no-auto-close \
+  --title 'Add a tested hello script' \
+  --body 'Add executable scripts/hello.sh that prints hello followed by a newline and exits 0. Add a shell test that checks the exact output and exit status.'
+bash scripts/dispatcher-tick.sh
+```
+
+在这个新仓库中，示例为 #1。`Dispatched dev-new for issue #1` 表示后台开发已启动。运行下面两条只读命令查看进度，直到第二条列出 Agent 创建的 PR 链接。打开 PR 查看改动和测试。`no-auto-close` 为这个示例保留人工合并。
+
+```bash
+bash scripts/status.sh --issue 1
+gh pr list --state open --json number,title,url
+```
+
+若 tick 输出 `dispatch deferred: back-pressure`，按日志中的资源指标释放容量，再运行一次 tick。需要日常调度时，可在长期使用的 checkout 中运行 `bash scripts/install-dispatcher-timer.sh`。它会为当前 macOS 用户安装或替换唯一的 `com.mergemill.dispatcher`，每 300 秒运行一次。已有其他项目使用该定时器时，首次验收只需上面的单次 tick。
+
+#### 向现有项目安装 skills
 
 ```bash
 npx skills add panzi-hub/MergeMill
@@ -52,18 +109,6 @@ npx skills add panzi-hub/MergeMill
 | **MergeMill-dispatcher** | Issue 扫描器，由 macOS launchd 每 300 秒调度开发和审查 Agent |
 | **MergeMill-common** | 共享的工作流强制 hooks 和 Agent 可调用的工具脚本 |
 | **create-issue** | 结构化 Issue 创建器：模板、MergeMill 标签指导、工作区变更附件 |
-
-**作为模板使用：**
-
-```bash
-gh repo create my-project --template panzi-hub/MergeMill
-cd my-project
-cp scripts/MergeMill.conf.example scripts/MergeMill.conf
-# 编辑 MergeMill.conf 填入项目配置
-( source scripts/MergeMill.conf && bash scripts/setup-labels.sh "$REPO" )
-# 安装唯一的调度时钟（macOS launchd，每 300 秒）
-bash scripts/install-dispatcher-timer.sh
-```
 
 ### 工作原理
 
@@ -86,7 +131,7 @@ MergeMill → in-progress → pending-review → reviewing → approved（审查
       │                                                 └─→ pending-dev（审查失败）
 ```
 
-失败分类：transient / agent / code / policy / configuration。分类写入运行结果，供状态排查；dispatcher 仍保留现有 PID、heartbeat 与 dispatch marker 控制。Webhook 驱动和独立 lease 服务尚未实现。
+失败分类：transient / agent / code / policy / configuration。分类写入运行结果，供状态排查；dispatcher 仍保留现有 PID、heartbeat 与 dispatch marker 控制。可选的 `dispatcher-wake.sh` 从标准输入接收转发的 GitHub 原始请求，验证签名、仓库和事件后，在已唤醒的 Mac 上提前触发同一个 tick。请求正文随后丢弃，launchd 继续按原周期运行。[Webhook 苏醒配置](docs/pipeline/webhook-wake.md)
 
 ### 安全性
 
@@ -133,7 +178,64 @@ It is not a finished product. Other operating systems belong in later releases. 
 
 ### Quick Start
 
-**Install as skills:**
+#### Open your first PR from the template on macOS
+
+Use a private GitHub repository you can administer and an issue you trust. This example uses Claude Code. You need an awake Mac, Homebrew, a Git identity that can commit and push, and a signed-in local coding agent with available model quota. Other CLIs have their own launch settings. [Agent CLI support matrix](docs/agent-clis.md)
+
+```bash
+brew install bash coreutils util-linux git gh jq shellcheck
+export PATH="$(brew --prefix bash)/bin:$(brew --prefix coreutils)/libexec/gnubin:$(brew --prefix util-linux)/bin:$PATH"
+bash --version | head -1
+command -v flock setsid timeout
+git var GIT_AUTHOR_IDENT
+gh api user --jq .login
+claude -p 'Reply READY'
+```
+
+Use Homebrew Bash 5 (minimum 4.3) so child processes can find it on PATH. The util-linux keg supplies `flock` with `-w` and `setsid`. On a new Mac, set your Git name and email with `git config --global user.name` and `user.email`. Run `gh auth login --hostname github.com --git-protocol https` if you need to sign in, then `gh auth setup-git` for HTTPS pushes. Install and sign in to Claude Code and confirm the probe above returns READY. [Homebrew](https://brew.sh/) · [Claude Code setup](https://code.claude.com/docs/en/setup)
+
+**1. Create a private repository from an empty directory.** Replace `my-project` with an unused name in your account. The template includes the skills, hooks and scripts.
+
+```bash
+gh repo create my-project --private --template panzi-hub/MergeMill --clone
+cd my-project
+gh repo view --json nameWithOwner --jq .nameWithOwner
+pwd -P
+cp scripts/MergeMill.conf.example scripts/MergeMill.conf
+```
+
+With Claude Code, use `claude plugin list` to check the two local plugins the template uses for code simplification and pre-push review. Install any missing plugin from the clone.
+
+```bash
+claude plugin install code-simplifier@claude-plugins-official
+claude plugin install pr-review-toolkit@claude-plugins-official
+```
+
+**2. Edit `scripts/MergeMill.conf`.** Set `REPO` to the printed `owner/my-project`, and `REPO_OWNER` and `REPO_NAME` to the parts before and after the slash. Give `PROJECT_ID` a unique name on this Mac and set `PROJECT_DIR` to the absolute path from `pwd -P`. Keep `GH_AUTH_MODE="token"` to use your gh login, `REVIEW_BOTS=""` for a run without external review bots, and `E2E_ENABLED="false"` for a run without a preview deployment.
+
+For this trusted example, Claude can use `AGENT_CMD="claude"`, `AGENT_PERMISSION_MODE="acceptEdits"` and `AGENT_DEV_EXTRA_ARGS="--allowedTools Bash,Read,Write,Edit,Skill,Task"`. This permits the unattended agent to run shell commands on your Mac. Git ignores the local config file.
+
+**3. Create a sample issue and dispatch it once.**
+
+```bash
+bash -n scripts/MergeMill.conf
+bash scripts/setup-labels.sh
+gh issue create --label MergeMill --label no-auto-close \
+  --title 'Add a tested hello script' \
+  --body 'Add executable scripts/hello.sh that prints hello followed by a newline and exits 0. Add a shell test that checks the exact output and exit status.'
+bash scripts/dispatcher-tick.sh
+```
+
+In this new repository the sample is #1. When you see `Dispatched dev-new for issue #1`, the background agent has started. Run the two read-only commands below to check progress until the second prints the agent's PR URL. Open the PR to inspect the code and test. The `no-auto-close` label leaves merging to you.
+
+```bash
+bash scripts/status.sh --issue 1
+gh pr list --state open --json number,title,url
+```
+
+If the tick prints `dispatch deferred: back-pressure`, free capacity for the resource named in the log and retry the tick. For ongoing dispatch, run `bash scripts/install-dispatcher-timer.sh` in the permanent checkout. It installs or replaces the current user's single `com.mergemill.dispatcher` LaunchAgent, which ticks every 300 seconds. If another project uses that timer, the manual tick above is sufficient for this trial.
+
+#### Install skills into an existing project
 
 ```bash
 npx skills add panzi-hub/MergeMill
@@ -146,18 +248,6 @@ npx skills add panzi-hub/MergeMill
 | **MergeMill-dispatcher** | Issue scanner dispatched by a macOS launchd agent every 300 seconds |
 | **MergeMill-common** | Shared workflow enforcement hooks and agent-callable utility scripts |
 | **create-issue** | Structured issue creator: templates, MergeMill label guidance, workspace change attachment |
-
-**Use as a template:**
-
-```bash
-gh repo create my-project --template panzi-hub/MergeMill
-cd my-project
-cp scripts/MergeMill.conf.example scripts/MergeMill.conf
-# Edit MergeMill.conf with your project settings
-( source scripts/MergeMill.conf && bash scripts/setup-labels.sh "$REPO" )
-# Install the only dispatcher clock (macOS launchd, every 300s)
-bash scripts/install-dispatcher-timer.sh
-```
 
 ### How It Works
 
@@ -180,7 +270,7 @@ MergeMill → in-progress → pending-review → reviewing → approved (review/
       │                                                 └─→ pending-dev (review failure)
 ```
 
-Failure classes: transient / agent / code / policy / configuration. They are recorded for diagnosis; dispatch still relies on the existing PID, heartbeat, and dispatch-marker controls. Webhook-driven dispatch and a standalone lease service are not implemented yet.
+Failure classes: transient / agent / code / policy / configuration. They are recorded for diagnosis; dispatch still relies on the existing PID, heartbeat, and dispatch-marker controls. The optional `dispatcher-wake.sh` reads a forwarded raw GitHub delivery on stdin. After verifying the signature, repository and event, it discards the body and kicks the same tick sooner on an awake Mac. Launchd keeps its regular schedule. [Webhook wake setup](docs/pipeline/webhook-wake.md)
 
 ### Security
 
