@@ -96,7 +96,7 @@ echo "$$" > "$lease/issue-42.pid"
 touch -t 200101010000 "$lease/issue-42.pid"
 expect 0 'dev lease is still alive' --project preview 42
 no_writes
-mode="$(stat -c '%a' "$lease" 2>/dev/null || stat -f '%Lp' "$lease")"
+mode="$(stat -c '%a' "$lease" 2>/dev/null)" || mode="$(stat -f '%Lp' "$lease")"
 [[ "$mode" == 750 ]]
 expect 1 'dev lease is still alive' --apply 42 --project preview
 no_writes
@@ -111,6 +111,26 @@ no_writes
 touch -t 200101010000 "$lease/issue-42.heartbeat"
 expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
 no_writes
+
+# Failed stat attempts can have stdout. Only a successful numeric mtime is
+# evidence that a lease is stale. Simulate a BSD fallback on either platform.
+cat > "$tmp/bin/stat" <<'STUB'
+#!/usr/bin/env bash
+case "$1:$2" in
+  -c:*) echo 'partial stat output'; exit 1 ;;
+  -f:%m) [[ ! -e "$FIXTURES/stat-error" ]] || { echo partial; exit 1; }
+         echo 978307200 ;;
+  -f:%Lp) echo 750 ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$tmp/bin/stat"
+expect 0 'in-progress -> pending-review (PR #81)' 42 --project preview
+no_writes
+touch "$FIXTURES/stat-error"
+expect 1 'could not verify dev lease' 42 --apply --project preview
+no_writes
+rm "$tmp/bin/stat" "$FIXTURES/stat-error"
 
 # A body mention alone is not a linked PR.
 pr_response '[{"number":13,"state":"OPEN","body":"mentions #42"}]' > "$FIXTURES/pr"

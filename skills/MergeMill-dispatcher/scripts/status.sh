@@ -228,9 +228,11 @@ _run_sort_epoch() {
   local d="$1" iso="" key=""
   if [[ -f "$d/meta.json" ]] && command -v jq >/dev/null 2>&1; then
     iso="$(jq -r '.started_at // empty' "$d/meta.json" 2>/dev/null || echo "")"
-    [[ -n "$iso" ]] && key="$(date -u -d "$iso" +%s 2>/dev/null || echo "")"
+    if [[ -n "$iso" ]]; then
+      key="$(_run_iso_epoch "$iso")" || key=""
+    fi
   fi
-  [[ -n "${key:-}" ]] || key="$(stat -c %Y "$d" 2>/dev/null || stat -f %m "$d" 2>/dev/null || echo 0)"
+  [[ -n "$key" ]] || key="$(_mtime_epoch "$d")"
   [[ "$key" =~ ^[0-9]+$ ]] || key=0
   printf '%s\n' "$key"
 }

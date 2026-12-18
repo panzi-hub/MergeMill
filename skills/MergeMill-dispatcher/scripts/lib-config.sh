@@ -117,7 +117,7 @@ pid_dir_for_project() {
     [[ -d "$parent" && -x "$parent" ]] || return 1
     if [[ -d "$dir" ]]; then
       local mode
-      mode="$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir")" || return 1
+      mode="$(stat -c '%a' "$dir" 2>/dev/null)" || mode="$(stat -f '%Lp' "$dir" 2>/dev/null)" || return 1
       [[ -O "$dir" && "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 022) == 0 )) || return 1
     fi
     printf '%s\n' "$dir"

@@ -2215,7 +2215,11 @@ _iso_age_seconds() {
 # comparison — the same one-liner was duplicated three times before this
 # extraction (INV-108, #361 review).
 _mtime_epoch() {
-  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo ""
+  # Capture each attempt separately. A failed stat can emit partial stdout.
+  local epoch
+  epoch=$(stat -c %Y "$1" 2>/dev/null) || epoch=$(stat -f %m "$1" 2>/dev/null) || return 0
+  [[ "$epoch" =~ ^-?[0-9]+$ ]] || return 0
+  printf '%s\n' "$epoch"
 }
 
 # Returns 0 if the issue's latest dispatch token is younger than
@@ -2917,23 +2921,19 @@ pid_alive() {
   now=$(date -u +%s)
   threshold=$(( hb_interval * 3 ))
 
-  # Tier 2: PID-file mtime (back-compat with pre-INV-29 wrappers that
-  # only touch the PID file). Symlink-defended (CWE-59).
-  if [ -f "$pid_file" ] && [ ! -L "$pid_file" ]; then
-    mtime=$(_mtime_epoch "$pid_file")
-    if [ -n "$mtime" ] && [ $(( now - mtime )) -lt "$threshold" ]; then
+  # Both the legacy PID-file heartbeat and the independent INV-29 sibling
+  # count. An unreadable timestamp cannot establish that the lease is dead.
+  local file
+  for file in "$pid_file" "$hb_file"; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    mtime=$(_mtime_epoch "$file")
+    if [[ -z "$mtime" ]]; then
+      PID_ALIVE_LAST_VERDICT="UNKNOWN"
+    elif (( now - mtime < threshold )); then
+      PID_ALIVE_LAST_VERDICT=""
       return 0
     fi
-  fi
-
-  # Tier 3: heartbeat sibling mtime (INV-29). Owned exclusively by the
-  # wrapper — survives spurious PID-file deletion. Same symlink defence.
-  if [ -f "$hb_file" ] && [ ! -L "$hb_file" ]; then
-    mtime=$(_mtime_epoch "$hb_file")
-    if [ -n "$mtime" ] && [ $(( now - mtime )) -lt "$threshold" ]; then
-      return 0
-    fi
-  fi
+  done
 
   return 1
 }
